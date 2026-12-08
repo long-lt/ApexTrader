@@ -35,11 +35,7 @@ def test_current_unclosed_candle_is_ignored():
 def test_strategy_emits_long_signal_only_after_a_fresh_breakout_candle_closes():
     h1 = make_candles(230, 3_600_000, start=100, step=0.1)
     m15 = make_candles(920, 900_000, start=100, step=0.025)
-    closes = [
-        122.4, 122.8, 122.5, 122.9, 122.6, 123.0, 122.7,
-        123.1, 122.8, 123.2, 122.9, 123.3, 123.0, 123.4,
-        123.1, 123.5, 123.2, 123.6, 123.3, 123.7, 124.4,
-    ]
+    closes = [Decimal("123") - Decimal("0.1") * index for index in range(20)] + [Decimal("123.2")]
     first = len(m15) - len(closes)
     for offset, close in enumerate(closes):
         index = first + offset
@@ -56,10 +52,10 @@ def test_strategy_emits_long_signal_only_after_a_fresh_breakout_candle_closes():
     strategy = HybridStrategy()
     # The breakout candle is still forming at this timestamp, so it cannot signal.
     assert strategy.evaluate(
-        "BTCUSDT", h1, m15, Decimal("124.4"), now_ms - 1
+        "BTCUSDT", h1, m15, Decimal("123.2"), now_ms - 1
     ) is None
 
-    signal = strategy.evaluate("BTCUSDT", h1, m15, Decimal("124.4"), now_ms)
+    signal = strategy.evaluate("BTCUSDT", h1, m15, Decimal("123.2"), now_ms)
     assert signal is not None
     assert signal.side is Side.LONG
 
