@@ -118,8 +118,10 @@ class BinanceFuturesClient:
     async def account(self) -> dict[str, Any]:
         return await self.request("GET", "/fapi/v3/account", signed=True)
 
-    async def positions(self) -> list[dict[str, Any]]:
-        return await self.request("GET", "/fapi/v3/positionRisk", signed=True)
+    async def positions(self, symbol: str | None = None) -> list[dict[str, Any]]:
+        return await self.request(
+            "GET", "/fapi/v3/positionRisk", {"symbol": symbol}, signed=True
+        )
 
     async def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
         return await self.request("GET", "/fapi/v1/openOrders", {"symbol": symbol}, signed=True)
