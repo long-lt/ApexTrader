@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Iterable, Sequence
+from collections.abc import Iterable, Sequence
 
 from app.models import Candle, Side, TradingSignal
 from app.perpetual_risk import MaintenanceBracket, MaintenanceSchedule
@@ -16,6 +16,7 @@ ONE = Decimal("1")
 class FundingPoint:
     timestamp_ms: int
     rate: Decimal
+    price: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,16 +61,16 @@ class _OpenPosition:
     stop_price: Decimal
     take_profit_price: Decimal
     liquidation_price: Decimal
+    funding: Decimal = ZERO
 
 
 class BacktestEngine:
-    """Single-position OHLC simulator; entries occur no earlier than the next bar.
+    """Single-position OHLC simulator with conservative intrabar assumptions.
 
-    Same-bar stop/target ambiguity is resolved against the strategy (stop first).
-    Stop gaps are filled at the next bar's open, not at the missed trigger price.
-    Funding is charged/credited only for funding timestamps inside the holding period.
-    Liquidation is an estimate based on the selected maintenance bracket, not an
-    exchange-exact simulation of fees, insurance-fund rules, or account liquidation.
+    Same-candle stop/target ambiguity is resolved stop-first. A stop gap exits
+    at the next bar open. Funding uses an event price when supplied; otherwise
+    it uses the most recent candle close strictly before the funding timestamp.
+    Liquidation prices are estimates, not exchange-exact results.
     """
 
     def __init__(
@@ -104,6 +105,7 @@ class BacktestEngine:
             raise ValueError("Candles must have unique, increasing open times")
         signal_rows = sorted(signals, key=lambda item: (item.candle_close_time, item.signal_id))
         funding_rows = sorted(funding, key=lambda item: item.timestamp_ms)
+        valid_signal_times = {candle.close_time for candle in ordered}
         if not ordered:
             return self._result(starting_equity, starting_equity, [], strategy_version)
 
@@ -111,68 +113,102 @@ class BacktestEngine:
         if schedule is None:
             schedule = MaintenanceSchedule(
                 symbol=signal_rows[0].symbol if signal_rows else "SIMULATED",
-                brackets=(MaintenanceBracket(ZERO, Decimal("1E50"), self.default_maintenance_rate, ZERO, leverage),),
+                brackets=(
+                    MaintenanceBracket(ZERO, Decimal("1E50"), self.default_maintenance_rate, ZERO, leverage),
+                ),
             )
-        equity = starting_equity
-        peak_equity = equity
+        cash_equity = starting_equity
+        peak_equity = starting_equity
         max_drawdown = ZERO
         trades: list[BacktestTrade] = []
         position: _OpenPosition | None = None
         signal_index = 0
         funding_index = 0
 
-        for candle in ordered:
+        def update_drawdown(marked_equity: Decimal) -> None:
+            nonlocal peak_equity, max_drawdown
+            peak_equity = max(peak_equity, marked_equity)
+            if peak_equity > ZERO:
+                max_drawdown = max(max_drawdown, (peak_equity - marked_equity) / peak_equity)
+
+        def funding_event_price(point: FundingPoint, candle_index: int, fallback: Decimal) -> Decimal:
+            if point.price is not None:
+                if point.price <= ZERO:
+                    raise ValueError("Funding event price must be positive")
+                return point.price
+            # Avoid using the current candle close if funding settles before that close.
+            for previous in reversed(ordered[:candle_index + 1]):
+                if previous.close_time < point.timestamp_ms:
+                    return previous.close
+            return fallback
+
+        for candle_index, candle in enumerate(ordered):
             available_signal: TradingSignal | None = None
-            while signal_index < len(signal_rows) and signal_rows[signal_index].candle_close_time < candle.open_time:
+            while (
+                signal_index < len(signal_rows)
+                and signal_rows[signal_index].candle_close_time < candle.open_time
+            ):
                 candidate = signal_rows[signal_index]
                 signal_index += 1
-                if position is None and available_signal is None:
+                # Ignore signals that do not correspond to an actual historical
+                # candle. Among eligible candidates, use the newest one.
+                if candidate.candle_close_time in valid_signal_times and position is None:
                     available_signal = candidate
 
-            if position is None and available_signal is not None:
+            if position is None and available_signal is not None and available_signal.reference_price > ZERO:
                 signal = available_signal
-                if signal.reference_price > ZERO:
-                    distance = abs(signal.reference_price - signal.stop_price)
-                    target_distance = abs(signal.take_profit_price - signal.reference_price)
-                    if distance > ZERO and target_distance > ZERO:
-                        direction = ONE if signal.side is Side.LONG else Decimal("-1")
-                        entry = candle.open * (ONE + self.slippage_rate * direction)
-                        risk_budget = equity * risk_per_trade
-                        quantity = min(risk_budget / distance, equity * Decimal(leverage) / entry)
-                        if quantity > ZERO:
-                            notional = quantity * entry
+                distance = abs(signal.reference_price - signal.stop_price)
+                target_distance = abs(signal.take_profit_price - signal.reference_price)
+                if distance > ZERO and target_distance > ZERO:
+                    direction = ONE if signal.side is Side.LONG else Decimal("-1")
+                    entry = candle.open * (ONE + self.slippage_rate * direction)
+                    risk_budget = cash_equity * risk_per_trade
+                    quantity = min(risk_budget / distance, cash_equity * Decimal(leverage) / entry)
+                    if quantity > ZERO:
+                        notional = quantity * entry
+                        try:
                             bracket = schedule.bracket_for(notional)
-                            if leverage <= bracket.max_leverage:
-                                stop = entry - distance if signal.side is Side.LONG else entry + distance
-                                target = entry + target_distance if signal.side is Side.LONG else entry - target_distance
-                                isolated_wallet = notional / Decimal(leverage)
-                                if signal.side is Side.LONG:
-                                    liquidation = (
-                                        quantity * entry - isolated_wallet - bracket.cumulative
-                                    ) / (quantity * (ONE - bracket.maintenance_rate))
-                                    safe_vs_stop = liquidation < stop
-                                else:
-                                    liquidation = (
-                                        isolated_wallet + quantity * entry + bracket.cumulative
-                                    ) / (quantity * (ONE + bracket.maintenance_rate))
-                                    safe_vs_stop = liquidation > stop
+                        except ValueError:
+                            bracket = None
+                        if bracket is not None and leverage <= bracket.max_leverage:
+                            stop = entry - distance if signal.side is Side.LONG else entry + distance
+                            target = (
+                                entry + target_distance
+                                if signal.side is Side.LONG else entry - target_distance
+                            )
+                            isolated_wallet = notional / Decimal(leverage)
+                            try:
+                                liquidation = schedule.liquidation_price(
+                                    side=signal.side,
+                                    quantity=quantity,
+                                    entry_price=entry,
+                                    isolated_wallet=isolated_wallet,
+                                )
+                            except ValueError:
+                                liquidation = None
+                            if liquidation is not None:
+                                safe_vs_stop = (
+                                    liquidation < stop
+                                    if signal.side is Side.LONG else liquidation > stop
+                                )
                                 if safe_vs_stop:
                                     position = _OpenPosition(
                                         signal, quantity, candle.open_time, entry,
-                                        stop, target, max(ZERO, liquidation),
+                                        stop, target, liquidation,
                                     )
 
             if position is None:
                 continue
 
+            direction = ONE if position.signal.side is Side.LONG else Decimal("-1")
             exit_price: Decimal | None = None
             reason = ""
-            direction = ONE if position.signal.side is Side.LONG else Decimal("-1")
+            gap_exit = False
             if position.signal.side is Side.LONG:
                 if candle.open <= position.liquidation_price:
-                    exit_price, reason = candle.open, "liquidation_gap"
+                    exit_price, reason, gap_exit = candle.open, "liquidation_gap", True
                 elif candle.open <= position.stop_price:
-                    exit_price, reason = candle.open, "stop_loss_gap"
+                    exit_price, reason, gap_exit = candle.open, "stop_loss_gap", True
                 elif candle.open >= position.take_profit_price:
                     exit_price, reason = position.take_profit_price, "take_profit"
                 elif candle.low <= position.stop_price:
@@ -183,9 +219,9 @@ class BacktestEngine:
                     exit_price, reason = position.take_profit_price, "take_profit"
             else:
                 if candle.open >= position.liquidation_price:
-                    exit_price, reason = candle.open, "liquidation_gap"
+                    exit_price, reason, gap_exit = candle.open, "liquidation_gap", True
                 elif candle.open >= position.stop_price:
-                    exit_price, reason = candle.open, "stop_loss_gap"
+                    exit_price, reason, gap_exit = candle.open, "stop_loss_gap", True
                 elif candle.open <= position.take_profit_price:
                     exit_price, reason = position.take_profit_price, "take_profit"
                 elif candle.high >= position.stop_price:
@@ -195,23 +231,36 @@ class BacktestEngine:
                 elif candle.low <= position.take_profit_price:
                     exit_price, reason = position.take_profit_price, "take_profit"
 
-            if exit_price is None and candle is ordered[-1]:
+            if exit_price is None and candle_index == len(ordered) - 1:
                 exit_price, reason = candle.close, "end_of_data"
+
+            # A gap exit occurs at the bar open; do not include a funding event
+            # that occurs later in that same candle.
+            exit_time_ms = candle.open_time if gap_exit else candle.close_time
+            funding_horizon = exit_time_ms if exit_price is not None else candle.close_time
+            while (
+                funding_index < len(funding_rows)
+                and funding_rows[funding_index].timestamp_ms <= funding_horizon
+            ):
+                point = funding_rows[funding_index]
+                funding_index += 1
+                if position.entry_time_ms < point.timestamp_ms <= funding_horizon:
+                    event_price = funding_event_price(point, candle_index, position.entry_price)
+                    position.funding += -direction * position.quantity * event_price * point.rate
+
+            entry_fee = position.quantity * position.entry_price * self.fee_rate
             if exit_price is None:
+                unrealized = position.quantity * (candle.close - position.entry_price) * direction
+                # Include open PnL, accrued funding, and entry fees in every
+                # candle's equity curve rather than waiting for settlement.
+                update_drawdown(cash_equity - entry_fee + unrealized + position.funding)
                 continue
 
             adverse_exit = exit_price * (ONE - self.slippage_rate * direction)
             gross = position.quantity * (adverse_exit - position.entry_price) * direction
-            entry_fee = position.quantity * position.entry_price * self.fee_rate
             exit_fee = position.quantity * adverse_exit * self.fee_rate
             fees = entry_fee + exit_fee
-            funding_cashflow = ZERO
-            while funding_index < len(funding_rows) and funding_rows[funding_index].timestamp_ms <= candle.close_time:
-                point = funding_rows[funding_index]
-                funding_index += 1
-                if position.entry_time_ms < point.timestamp_ms <= candle.close_time:
-                    funding_cashflow += -direction * position.quantity * candle.close * point.rate
-            net = gross - fees + funding_cashflow
+            net = gross - fees + position.funding
             trades.append(
                 BacktestTrade(
                     signal_id=position.signal.signal_id,
@@ -219,23 +268,21 @@ class BacktestEngine:
                     side=position.signal.side,
                     quantity=position.quantity,
                     entry_time_ms=position.entry_time_ms,
-                    exit_time_ms=candle.close_time,
+                    exit_time_ms=exit_time_ms,
                     entry_price=position.entry_price,
                     exit_price=adverse_exit,
                     gross_pnl=gross,
                     fees=fees,
-                    funding=funding_cashflow,
+                    funding=position.funding,
                     net_pnl=net,
                     exit_reason=reason,
                 )
             )
-            equity += net
-            peak_equity = max(peak_equity, equity)
-            if peak_equity > ZERO:
-                max_drawdown = max(max_drawdown, (peak_equity - equity) / peak_equity)
+            cash_equity += net
+            update_drawdown(cash_equity)
             position = None
 
-        return self._result(starting_equity, equity, trades, strategy_version, max_drawdown)
+        return self._result(starting_equity, cash_equity, trades, strategy_version, max_drawdown)
 
     @staticmethod
     def _result(
