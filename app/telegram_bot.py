@@ -13,9 +13,12 @@ logger = logging.getLogger(__name__)
 
 
 class TelegramController:
-    def __init__(self, settings: Settings, store: Store) -> None:
+    def __init__(
+        self, settings: Settings, store: Store, entry_lock: asyncio.Lock | None = None
+    ) -> None:
         self.settings = settings
         self.store = store
+        self.entry_lock = entry_lock or asyncio.Lock()
         self.offset = 0
 
     async def _call(self, client: httpx.AsyncClient, method: str, payload: dict[str, Any] | None = None) -> dict:
@@ -52,17 +55,27 @@ class TelegramController:
         if command == "/status":
             reply = f"ApexTrader DEMO\nState: {state}\nOrder execution enabled: {self.settings.orders_allowed}"
         elif command == "/pause":
-            self.store.set_state("trading_state", "PAUSED")
-            reply = "Đã pause: không mở vị thế mới; các lệnh bảo vệ hiện hữu không bị hủy."
+            async with self.entry_lock:
+                state = self.store.get_state("trading_state", "RUNNING")
+                if state == "RUNNING":
+                    self.store.set_state("trading_state", "PAUSED")
+                    reply = "Đã pause: không mở vị thế mới; các lệnh bảo vệ hiện hữu không bị hủy."
+                else:
+                    reply = f"Không thay đổi trạng thái {state}; khóa rủi ro/khẩn cấp được giữ nguyên."
         elif command == "/kill":
-            self.store.set_state("trading_state", "HALTED")
+            async with self.entry_lock:
+                self.store.set_state("trading_state", "HALTED")
             reply = "KILL SWITCH: đã khóa mở lệnh mới. Kiểm tra vị thế và lệnh bảo vệ trên Binance Demo."
         elif command == "/resume":
-            if state in {"RISK_LOCKED", "HALTED"}:
-                reply = "Không thể resume trạng thái khóa rủi ro/khẩn cấp qua Telegram. Cần xử lý và xác nhận qua vận hành."
-            else:
-                self.store.set_state("trading_state", "RUNNING")
-                reply = "Đã resume scan. Cấu hình Demo order gate vẫn được áp dụng."
+            async with self.entry_lock:
+                state = self.store.get_state("trading_state", "RUNNING")
+                if state in {"RISK_LOCKED", "HALTED"}:
+                    reply = "Không thể resume trạng thái khóa rủi ro/khẩn cấp qua Telegram. Cần xử lý và xác nhận qua vận hành."
+                elif state == "PAUSED":
+                    self.store.set_state("trading_state", "RUNNING")
+                    reply = "Đã resume scan. Cấu hình Demo order gate vẫn được áp dụng."
+                else:
+                    reply = f"Không cần resume; trạng thái hiện tại là {state}."
         else:
             reply = "Lệnh hỗ trợ: /status /pause /resume /kill"
         await self._call(client, "sendMessage", {"chat_id": chat_id, "text": reply})
