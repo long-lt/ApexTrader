@@ -67,7 +67,7 @@ class BinanceFuturesClient:
         url = f"{DEMO_REST_URL}{path}" + (f"?{query}" if query else "")
         try:
             response = await self._http.request(method, url, headers=headers)
-        except (httpx.TimeoutException, httpx.NetworkError) as exc:
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
             if signed and self._is_order_mutation(method, path):
                 raise OrderOutcomeUnknown(
                     "Order mutation timed out; reconcile by the supplied client ID before retry"
@@ -96,6 +96,10 @@ class BinanceFuturesClient:
         try:
             return response.json()
         except ValueError as exc:
+            if signed and self._is_order_mutation(method, path):
+                raise OrderOutcomeUnknown(
+                    "Invalid JSON after order mutation; reconcile by client ID before any retry"
+                ) from exc
             raise BinanceAPIError("Binance returned invalid JSON") from exc
 
     async def exchange_info(self) -> dict[str, Any]:
@@ -157,6 +161,7 @@ class BinanceFuturesClient:
             )
             if not isinstance(rows, list):
                 raise BinanceAPIError("Binance income history response was not a list")
+            new_count = 0
             for row in rows:
                 identity = (
                     row.get("tranId"), row.get("time"), row.get("symbol"),
@@ -165,13 +170,16 @@ class BinanceFuturesClient:
                 if identity not in seen:
                     seen.add(identity)
                     collected.append(row)
+                    new_count += 1
             if len(rows) < 1000:
                 return collected
-            latest_time = max(int(row.get("time", cursor)) for row in rows)
-            next_cursor = latest_time + 1
-            if next_cursor <= cursor:
-                raise BinanceAPIError("Income history pagination did not advance; ledger is incomplete")
-            cursor = next_cursor
+            latest_time = max(int(row["time"]) for row in rows if row.get("time") is not None)
+            if latest_time < cursor or new_count == 0:
+                raise BinanceAPIError(
+                    "Income pagination cannot advance without risking omitted same-timestamp records"
+                )
+            # Overlap the boundary timestamp; deduplication above removes already-seen rows.
+            cursor = latest_time
             if end_time_ms is not None and cursor > end_time_ms:
                 return collected
         raise BinanceAPIError("Income history exceeded pagination safety limit; refusing partial ledger")
@@ -193,14 +201,16 @@ class BinanceFuturesClient:
 
     async def derivatives_market_data(self, symbol: str) -> dict[str, Any]:
         """Fetch current mark/funding/open-interest plus a short OI history for analytics."""
-        premium, interest = await asyncio.gather(
-            self.request("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}),
-            self.open_interest(symbol),
-        )
+        # Mark/index/funding are required for signal evaluation. Open interest is
+        # optional analytics and must never prevent the existing Hybrid strategy.
+        premium = await self.request("GET", "/fapi/v1/premiumIndex", {"symbol": symbol})
+        try:
+            interest = await self.open_interest(symbol)
+        except BinanceAPIError:
+            interest = None
         try:
             interest_history = await self.open_interest_history(symbol, period="15m", limit=96)
         except BinanceAPIError:
-            # Current mark, funding and OI are still useful; expose missing history explicitly.
             interest_history = []
         return {
             "premium_index": premium,
@@ -227,18 +237,21 @@ class BinanceFuturesClient:
             )
             if not isinstance(rows, list):
                 raise BinanceAPIError("Binance funding history response was not a list")
+            new_count = 0
             for row in rows:
                 identity = (row.get("symbol"), row.get("fundingTime"), row.get("fundingRate"))
                 if identity not in seen:
                     seen.add(identity)
                     collected.append(row)
+                    new_count += 1
             if len(rows) < 1000:
                 return sorted(collected, key=lambda row: int(row["fundingTime"]))
-            latest_time = max(int(row.get("fundingTime", cursor)) for row in rows)
-            next_cursor = latest_time + 1
-            if next_cursor <= cursor:
-                raise BinanceAPIError("Funding history pagination did not advance; history is incomplete")
-            cursor = next_cursor
+            latest_time = max(int(row["fundingTime"]) for row in rows if row.get("fundingTime") is not None)
+            if latest_time < cursor or new_count == 0:
+                raise BinanceAPIError(
+                    "Funding pagination cannot advance without risking omitted boundary records"
+                )
+            cursor = latest_time
             if end_time_ms is not None and cursor > end_time_ms:
                 return sorted(collected, key=lambda row: int(row["fundingTime"]))
         raise BinanceAPIError("Funding history exceeded pagination safety limit; refusing partial history")
