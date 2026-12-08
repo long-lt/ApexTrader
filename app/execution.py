@@ -118,7 +118,7 @@ class ExecutionService:
         except OrderOutcomeUnknown:
             # Resolve ambiguity; never repeat an emergency close blindly.
             await self.client.get_order_by_client_id(symbol, client_id)
-        positions = await self.client.positions()
+        positions = await self.client.positions(symbol)
         matching = [row for row in positions if row.get("symbol") == symbol]
         if len(matching) != 1 or "positionAmt" not in matching[0]:
             raise RuntimeError(f"Cannot verify emergency close: Binance positionAmt missing for {symbol}")
@@ -135,6 +135,9 @@ class ExecutionService:
         # for protective prices after the fill.
         filters = parse_symbol_filters(await self.client.exchange_info(), signal.symbol)
         await self.client.prepare_symbol(signal.symbol, self.client.settings.leverage)
+        # This is an explicit, successful configuration action; never infer margin mode
+        # from optional fields in a positionRisk response.
+        self.store.set_state(f"margin_mode:{signal.symbol}", "ISOLATED")
         client_order_id = f"apx_{signal.signal_id[:20]}"
         lifecycle = OrderLifecycle()
         lifecycle.transition(OrderState.SUBMITTING)
@@ -442,7 +445,7 @@ class ExecutionService:
 
             try:
                 executed_qty = Decimal(str(remote["executedQty"]))
-                positions = await self.client.positions()
+                positions = await self.client.positions(symbol)
                 matching = [row for row in positions if row.get("symbol") == symbol]
                 if len(matching) != 1 or "positionAmt" not in matching[0]:
                     raise RuntimeError(f"Cannot verify positionAmt for pending entry {symbol}")
