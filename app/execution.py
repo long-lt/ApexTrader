@@ -23,6 +23,16 @@ class ExecutionService:
         self, signal: TradingSignal, client_id: str, decision: RiskDecision,
         lifecycle: OrderLifecycle, entry: dict[str, Any] | None = None,
     ) -> None:
+        existing = self.store.get_order(client_id)
+        payload = dict(existing["payload"]) if existing else {}
+        payload.update(entry or {})
+        payload["_signal"] = {
+            "side": signal.side.value,
+            "reference_price": str(signal.reference_price),
+            "stop_price": str(signal.stop_price),
+            "take_profit_price": str(signal.take_profit_price),
+        }
+        payload.setdefault("_recovery", {}).setdefault("stage", "SUBMITTING")
         row = entry or {}
         self.store.upsert_order(
             client_order_id=client_id, symbol=signal.symbol, signal_id=signal.signal_id,
@@ -30,16 +40,23 @@ class ExecutionService:
             quantity=decision.quantity,
             executed_qty=Decimal(str(row.get("executedQty", "0"))),
             average_price=Decimal(str(row.get("avgPrice", "0") or "0")),
-            status=lifecycle.state.value, payload=row,
+            status=lifecycle.state.value, payload=payload,
         )
 
     async def _place_algo_or_resolve(
         self, symbol: str, side: str, order_type: str, trigger_price: Decimal, client_id: str
     ) -> dict[str, Any]:
         try:
-            return await self.client.place_close_position_algo(
+            result = await self.client.place_close_position_algo(
                 symbol, side, order_type, trigger_price, client_id
             )
+            status = str(result.get("algoStatus", "")).upper()
+            if not status:
+                result = await self.client.get_algo_order(client_algo_id=client_id)
+                status = str(result.get("algoStatus", "")).upper()
+            if status != "NEW":
+                raise RuntimeError(f"{order_type} Algo order was not confirmed active: {result}")
+            return result
         except OrderOutcomeUnknown as exc:
             # Never send a second POST. Query the Algo client ID to discover the first result.
             try:
@@ -59,19 +76,37 @@ class ExecutionService:
         if not client_ids:
             return
         orders = await self.client.open_algo_orders(symbol)
-        for order in orders:
-            client_id = str(order.get("clientAlgoId", ""))
-            if client_id not in client_ids or str(order.get("algoStatus", "")).upper() != "NEW":
+        by_client_id = {str(row.get("clientAlgoId", "")): row for row in orders}
+        terminal = {"CANCELED", "EXPIRED", "FINISHED", "TRIGGERED", "REJECTED"}
+        for client_id in client_ids:
+            order = by_client_id.get(client_id)
+            if order is None:
+                try:
+                    order = await self.client.get_algo_order(client_algo_id=client_id)
+                except BinanceAPIError as exc:
+                    if "-2013" in str(exc):
+                        continue
+                    raise
+            status = str(order.get("algoStatus", "")).upper()
+            if status in terminal:
                 continue
+            if status != "NEW":
+                raise RuntimeError(
+                    f"Cannot verify Algo status for {client_id}: {status or 'missing'}"
+                )
             algo_id = order.get("algoId")
             if algo_id is None:
                 raise RuntimeError(f"Cannot cancel protection {client_id}: missing algoId")
             try:
                 await self.client.cancel_algo_order(symbol, algo_id)
             except OrderOutcomeUnknown:
-                current = await self.client.get_algo_order(algo_id=algo_id)
-                if str(current.get("algoStatus", "")).upper() == "NEW":
-                    raise RuntimeError(f"Cancel outcome unknown for active protection {client_id}")
+                pass
+            current = await self.client.get_algo_order(algo_id=algo_id)
+            final_status = str(current.get("algoStatus", "")).upper()
+            if final_status not in terminal:
+                raise RuntimeError(
+                    f"Protection cancellation is not confirmed for {client_id}: {final_status or 'missing'}"
+                )
 
     async def _emergency_close_and_verify(
         self, symbol: str, exit_side: str, quantity: Decimal, client_id: str
@@ -84,13 +119,10 @@ class ExecutionService:
             # Resolve ambiguity; never repeat an emergency close blindly.
             await self.client.get_order_by_client_id(symbol, client_id)
         positions = await self.client.positions()
-        amount = next(
-            (
-                Decimal(str(row.get("positionAmt", "0")))
-                for row in positions if row.get("symbol") == symbol
-            ),
-            Decimal("0"),
-        )
+        matching = [row for row in positions if row.get("symbol") == symbol]
+        if len(matching) != 1 or "positionAmt" not in matching[0]:
+            raise RuntimeError(f"Cannot verify emergency close: Binance positionAmt missing for {symbol}")
+        amount = Decimal(str(matching[0]["positionAmt"]))
         return amount == Decimal("0")
 
     async def execute(self, signal: TradingSignal, decision: RiskDecision) -> dict[str, Any]:
@@ -99,6 +131,9 @@ class ExecutionService:
         if not self.client.settings.orders_allowed:
             raise RuntimeError("Demo order execution is disabled by configuration")
 
+        # Obtain exchange filters before creating exposure and reuse the snapshot
+        # for protective prices after the fill.
+        filters = parse_symbol_filters(await self.client.exchange_info(), signal.symbol)
         await self.client.prepare_symbol(signal.symbol, self.client.settings.leverage)
         client_order_id = f"apx_{signal.signal_id[:20]}"
         lifecycle = OrderLifecycle()
@@ -148,6 +183,7 @@ class ExecutionService:
             "FILLED": OrderState.FILLED,
             "CANCELED": OrderState.CANCELED,
             "EXPIRED": OrderState.CANCELED,
+            "EXPIRED_IN_MATCH": OrderState.CANCELED,
             "REJECTED": OrderState.REJECTED,
         }
         status = str(entry.get("status", "")).upper()
@@ -183,7 +219,7 @@ class ExecutionService:
             if target_state is None:
                 self.store.set_state("trading_state", "HALTED")
                 raise RuntimeError(f"Unknown order status after cancel: {status}")
-            if status not in {"CANCELED", "EXPIRED", "FILLED"}:
+            if status not in {"CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "FILLED"}:
                 self.store.set_state("trading_state", "HALTED")
                 self.store.add_event(
                     "PARTIAL_FILL_CANCEL_UNCONFIRMED",
@@ -210,6 +246,7 @@ class ExecutionService:
                 {"client_order_id": client_order_id, "status": lifecycle.state.value},
                 signal.symbol,
             )
+            self.store.set_order_recovery_stage(client_order_id, "RESOLVED")
             return {"status": lifecycle.state.value, "executed_qty": "0"}
         if avg_price <= 0:
             self.store.set_state("trading_state", "HALTED")
@@ -227,7 +264,7 @@ class ExecutionService:
             stop_price = avg_price + stop_distance
             take_price = avg_price - target_distance
 
-        filters = parse_symbol_filters(await self.client.exchange_info(), signal.symbol)
+        self.store.set_order_recovery_stage(client_order_id, "PROTECTION_PENDING")
         if signal.side is Side.LONG:
             stop_price = round_to_tick(stop_price, filters.tick_size, round_up=False)
             take_price = round_to_tick(take_price, filters.tick_size, round_up=True)
@@ -249,18 +286,39 @@ class ExecutionService:
         stop: dict[str, Any] | None = None
         take: dict[str, Any] | None = None
         try:
+            if avg_price <= 0:
+                raise RuntimeError("Executed order has no valid average fill price")
+            if stop_distance <= 0 or target_distance <= 0:
+                raise RuntimeError("Signal has invalid protection distances")
+            if signal.side is Side.LONG:
+                stop_price = round_to_tick(avg_price - stop_distance, filters.tick_size, round_up=False)
+                take_price = round_to_tick(avg_price + target_distance, filters.tick_size, round_up=True)
+            else:
+                stop_price = round_to_tick(avg_price + stop_distance, filters.tick_size, round_up=True)
+                take_price = round_to_tick(avg_price - target_distance, filters.tick_size, round_up=False)
+            if stop_price <= 0 or take_price <= 0:
+                raise RuntimeError("Rebased protective price is not positive")
+            if (signal.side is Side.LONG and not (stop_price < avg_price < take_price)) or (
+                signal.side is Side.SHORT and not (take_price < avg_price < stop_price)
+            ):
+                raise RuntimeError("Rounded protective prices are not on the correct side of the fill")
+            actual_stop_risk = executed_qty * abs(avg_price - stop_price)
+            if actual_stop_risk > decision.risk_amount:
+                raise RuntimeError(
+                    f"Rounded stop risk {actual_stop_risk} exceeds approved risk {decision.risk_amount}"
+                )
+
             stop = await self._place_algo_or_resolve(
                 signal.symbol, exit_side, "STOP_MARKET", stop_price, stop_client_id
             )
-            if str(stop.get("algoStatus", "NEW")).upper() != "NEW":
-                raise RuntimeError(f"Stop Algo order was not accepted: {stop}")
             take = await self._place_algo_or_resolve(
                 signal.symbol, exit_side, "TAKE_PROFIT_MARKET", take_price, take_client_id
             )
-            if str(take.get("algoStatus", "NEW")).upper() != "NEW":
-                raise RuntimeError(f"Take-profit Algo order was not accepted: {take}")
         except Exception as protection_error:
-            logger.exception("Protection setup failed for %s; attempting cleanup and emergency close", signal.symbol)
+            logger.exception(
+                "Protection preparation/placement failed for %s; attempting cleanup and emergency close",
+                signal.symbol,
+            )
             cleanup_error: str | None = None
             try:
                 await self._cancel_known_protection(
@@ -268,7 +326,10 @@ class ExecutionService:
                 )
             except Exception as exc:
                 cleanup_error = str(exc)
-                logger.critical("Could not confirm removal of all protective orders for %s", signal.symbol, exc_info=True)
+                logger.critical(
+                    "Could not confirm removal of all protective orders for %s",
+                    signal.symbol, exc_info=True,
+                )
 
             closed = False
             try:
@@ -276,16 +337,18 @@ class ExecutionService:
                     signal.symbol, exit_side, executed_qty, f"apxc_{signal.signal_id[:20]}"
                 )
             except Exception:
-                logger.critical("Emergency close failed for %s: manual intervention required", signal.symbol, exc_info=True)
-            if closed:
-                self.store.close_position(signal.symbol, "protection_setup_failed_emergency_close")
+                logger.critical(
+                    "Emergency close failed for %s: manual intervention required",
+                    signal.symbol, exc_info=True,
+                )
             self.store.set_state("trading_state", "HALTED")
             self.store.add_event(
                 "PROTECTION_FAILED",
                 {"client_order_id": client_order_id, "executed_qty": executed_qty,
                  "stop_order": stop, "take_order": take, "error": str(protection_error),
                  "protection_cleanup_error": cleanup_error,
-                 "emergency_close_verified": closed, "manual_review_required": not closed or cleanup_error is not None},
+                 "emergency_close_verified": closed,
+                 "manual_review_required": not closed or cleanup_error is not None},
                 signal.symbol,
             )
             raise
@@ -329,10 +392,8 @@ class ExecutionService:
             raise RuntimeError("Position protected but fill ledger cannot be reconciled without orderId")
         try:
             fills = await self.client.user_trades_for_order(signal.symbol, int(order_id))
-            total_fill_qty = Decimal("0")
             for fill in fills:
                 quantity = Decimal(str(fill.get("qty", "0")))
-                total_fill_qty += quantity
                 self.store.add_fill(
                     trade_id=str(fill["id"]),
                     client_order_id=client_order_id,
@@ -342,6 +403,7 @@ class ExecutionService:
                     commission=Decimal(str(fill.get("commission", "0"))),
                     payload=fill,
                 )
+            total_fill_qty = self.store.fill_quantity_for_order(client_order_id)
             if abs(total_fill_qty - executed_qty) > Decimal("0.00000001"):
                 raise RuntimeError(
                     f"Fill ledger quantity {total_fill_qty} differs from order executed quantity {executed_qty}"
@@ -355,6 +417,7 @@ class ExecutionService:
                 signal.symbol,
             )
             raise
+        self.store.set_order_recovery_stage(client_order_id, "PROTECTED")
         return result
 
     async def reconcile(self) -> bool:
