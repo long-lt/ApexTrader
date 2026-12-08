@@ -12,7 +12,7 @@ async def test_income_history_paginates_past_first_thousand_rows():
     calls = []
 
     async def handler(request):
-        start = int(parse_qs(request.url.query)["startTime"][0])
+        start = int(request.url.params["startTime"])
         calls.append(start)
         if len(calls) == 1:
             rows = [
