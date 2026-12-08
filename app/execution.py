@@ -174,6 +174,7 @@ class ExecutionService:
         except BinanceAPIError as exc:
             lifecycle.transition(OrderState.REJECTED)
             self._save_entry_order(signal, client_order_id, decision, lifecycle, {"error": str(exc)})
+            self.store.set_order_recovery_stage(client_order_id, "RESOLVED")
             self.store.add_event("ORDER_REJECTED", {"error": str(exc)}, signal.symbol)
             raise
 
@@ -391,11 +392,152 @@ class ExecutionService:
         self.store.set_order_recovery_stage(client_order_id, "PROTECTED")
         return result
 
+    async def _recover_pending_entries(self) -> bool:
+        """Resolve durable SUBMITTING/UNKNOWN/PROTECTION_PENDING intents before new entries."""
+        terminal = {"FILLED", "CANCELED", "EXPIRED", "EXPIRED_IN_MATCH", "REJECTED"}
+        open_states = {"NEW", "PARTIALLY_FILLED"}
+        for order in self.store.pending_entry_orders():
+            client_id = str(order["client_order_id"])
+            symbol = str(order["symbol"])
+            try:
+                remote = await self.client.get_order_by_client_id(symbol, client_id)
+            except Exception as exc:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "PENDING_ENTRY_LOOKUP_FAILED",
+                    {"client_order_id": client_id, "error": str(exc), "manual_review_required": True},
+                    symbol,
+                )
+                return False
+
+            status = str(remote.get("status", "")).upper()
+            if status in open_states:
+                try:
+                    await self.client.cancel_order(symbol, client_id)
+                except Exception:
+                    # The following query, not the cancel response, determines whether
+                    # the unfilled remainder is terminal.
+                    pass
+                try:
+                    remote = await self.client.get_order_by_client_id(symbol, client_id)
+                except Exception as exc:
+                    self.store.set_state("trading_state", "HALTED")
+                    self.store.add_event(
+                        "PENDING_ENTRY_CANCEL_UNCONFIRMED",
+                        {"client_order_id": client_id, "error": str(exc), "manual_review_required": True},
+                        symbol,
+                    )
+                    return False
+                status = str(remote.get("status", "")).upper()
+
+            if status not in terminal:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "PENDING_ENTRY_STATUS_UNKNOWN",
+                    {"client_order_id": client_id, "status": status or "missing",
+                     "manual_review_required": True},
+                    symbol,
+                )
+                return False
+
+            try:
+                executed_qty = Decimal(str(remote["executedQty"]))
+                positions = await self.client.positions()
+                matching = [row for row in positions if row.get("symbol") == symbol]
+                if len(matching) != 1 or "positionAmt" not in matching[0]:
+                    raise RuntimeError(f"Cannot verify positionAmt for pending entry {symbol}")
+                amount = Decimal(str(matching[0]["positionAmt"]))
+            except Exception as exc:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "PENDING_ENTRY_POSITION_UNVERIFIED",
+                    {"client_order_id": client_id, "error": str(exc), "manual_review_required": True},
+                    symbol,
+                )
+                return False
+
+            if executed_qty > 0:
+                expected_sign = Decimal("1") if str(order["side"]).upper() == "BUY" else Decimal("-1")
+                if amount != 0 and (
+                    amount * expected_sign <= 0
+                    or abs(amount) > executed_qty + Decimal("0.00000001")
+                ):
+                    self.store.set_state("trading_state", "HALTED")
+                    self.store.add_event(
+                        "PENDING_ENTRY_POSITION_MISMATCH",
+                        {"client_order_id": client_id, "executed_qty": executed_qty,
+                         "exchange_position_amt": amount, "manual_review_required": True},
+                        symbol,
+                    )
+                    return False
+            elif amount != 0:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "UNTRACKED_POSITION_WITHOUT_ENTRY_FILL",
+                    {"client_order_id": client_id, "exchange_position_amt": amount,
+                     "manual_review_required": True},
+                    symbol,
+                )
+                return False
+
+            signal_id = str(order["signal_id"])
+            algo_ids = {f"apxs_{signal_id[:20]}", f"apxt_{signal_id[:20]}"}
+            cleanup_error: str | None = None
+            try:
+                await self._cancel_known_protection(symbol, algo_ids)
+            except Exception as exc:
+                cleanup_error = str(exc)
+
+            closed = amount == 0
+            if amount != 0:
+                exit_side = "SELL" if amount > 0 else "BUY"
+                try:
+                    closed = await self._emergency_close_and_verify(
+                        symbol, exit_side, abs(amount), f"apxr_{signal_id[:20]}"
+                    )
+                except Exception as exc:
+                    self.store.add_event(
+                        "PENDING_ENTRY_EMERGENCY_CLOSE_FAILED",
+                        {"client_order_id": client_id, "error": str(exc),
+                         "manual_review_required": True},
+                        symbol,
+                    )
+                    closed = False
+
+            if not closed or cleanup_error is not None:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "PENDING_ENTRY_RECOVERY_INCOMPLETE",
+                    {"client_order_id": client_id, "exchange_position_amt": amount,
+                     "emergency_close_verified": closed, "protection_cleanup_error": cleanup_error,
+                     "manual_review_required": True},
+                    symbol,
+                )
+                return False
+
+            self.store.set_order_recovery_stage(client_id, "RESOLVED_BY_RECOVERY_CLOSE")
+            self.store.add_event(
+                "PENDING_ENTRY_RECOVERED",
+                {"client_order_id": client_id, "exchange_status": status,
+                 "executed_qty": executed_qty, "position_flat_verified": True},
+                symbol,
+            )
+        return True
+
     async def reconcile(self) -> bool:
         """Fail closed if exchange positions and locally protected positions disagree."""
+        if not await self._recover_pending_entries():
+            return False
         broker_rows = await self.client.positions()
+        if any("positionAmt" not in row for row in broker_rows):
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "POSITION_RECONCILIATION_DATA_MISSING",
+                {"reason": "Binance position row omitted positionAmt", "manual_review_required": True},
+            )
+            return False
         broker_positions = [
-            row for row in broker_rows if Decimal(str(row.get("positionAmt", "0"))) != Decimal("0")
+            row for row in broker_rows if Decimal(str(row["positionAmt"])) != Decimal("0")
         ]
         local_positions = self.store.open_positions()
         report = reconcile_positions(local_positions, broker_positions)
