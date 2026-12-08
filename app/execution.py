@@ -112,13 +112,23 @@ class ExecutionService:
     async def _emergency_close_and_verify(
         self, symbol: str, exit_side: str, quantity: Decimal, client_id: str
     ) -> bool:
+        # Resolve a previous attempt before sending any POST. Only an explicit
+        # not-found response permits the first submission; all other lookup
+        # failures are uncertain and must fail closed.
         try:
-            await self.client.place_market_order(
-                symbol, exit_side, quantity, client_id, reduce_only=True
-            )
-        except OrderOutcomeUnknown:
-            # Resolve ambiguity; never repeat an emergency close blindly.
             await self.client.get_order_by_client_id(symbol, client_id)
+        except BinanceAPIError as lookup_error:
+            if "-2013" not in str(lookup_error):
+                raise OrderOutcomeUnknown(
+                    "Emergency-close client ID lookup failed; refusing a duplicate POST"
+                ) from lookup_error
+            try:
+                await self.client.place_market_order(
+                    symbol, exit_side, quantity, client_id, reduce_only=True
+                )
+            except OrderOutcomeUnknown:
+                # Do not repeat. Verify by the same stable client ID.
+                await self.client.get_order_by_client_id(symbol, client_id)
         positions = await self.client.positions(symbol)
         matching = [row for row in positions if row.get("symbol") == symbol]
         if len(matching) != 1 or "positionAmt" not in matching[0]:
@@ -310,7 +320,7 @@ class ExecutionService:
             closed = False
             try:
                 closed = await self._emergency_close_and_verify(
-                    signal.symbol, exit_side, executed_qty, f"apxc_{signal.signal_id[:20]}"
+                    signal.symbol, exit_side, executed_qty, f"apxr_{signal.signal_id[:20]}"
                 )
             except Exception:
                 logger.critical(
