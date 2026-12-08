@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+import pytest
+
 from app.storage import Store
 
 
