@@ -18,6 +18,7 @@ from app.perpetual_risk import (
     cross_margin_health,
     evaluate_isolated_position,
 )
+from app.reconciliation import reconcile_positions
 from app.risk import RiskLimits, RiskManager, parse_symbol_filters, round_to_tick
 from app.storage import Store
 from app.strategy import HybridStrategy
@@ -121,13 +122,25 @@ class TradingEngine:
         )
         equity = Decimal(str(account.get("totalMarginBalance", "0")))
         available = Decimal(str(account.get("availableBalance", "0")))
-        active = [p for p in positions if Decimal(str(p.get("positionAmt", "0"))) != 0]
-        local_active = self.store.open_positions()
-        if len(local_active) != len(active):
+        if any("positionAmt" not in position for position in positions):
             self.store.set_state("trading_state", "HALTED")
             self.store.add_event(
                 "RISK_REJECTED",
-                {"reason": "Local position ledger does not match exchange positions"},
+                {"reason": "Binance position response omitted positionAmt",
+                 "manual_review_required": True},
+                signal.symbol,
+            )
+            return
+        active = [p for p in positions if Decimal(str(p["positionAmt"])) != 0]
+        local_active = self.store.open_positions()
+        report = reconcile_positions(local_active, active)
+        if not report.consistent:
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "RISK_REJECTED",
+                {"reason": "Local/exchange positions differ by symbol, side or quantity",
+                 "broker_only": report.broker_only, "local_only": report.local_only,
+                 "mismatched": report.mismatched},
                 signal.symbol,
             )
             return
@@ -180,16 +193,21 @@ class TradingEngine:
             mark = Decimal(str(position.get("markPrice", "0")))
             entry = Decimal(str(position.get("entryPrice", "0")))
             notional = abs(amount * mark)
-            if str(position.get("marginType", "")).lower() == "isolated":
-                isolated_wallet = Decimal(str(position.get("isolatedWallet") or position.get("isolatedMargin") or "0"))
-                if isolated_wallet <= 0 or mark <= 0 or entry <= 0:
+            # Margin mode comes from our persisted, successful prepare_symbol action.
+            # Missing mode must not silently become Cross Margin.
+            margin_mode = self.store.get_state(f"margin_mode:{symbol}", "").upper()
+            if margin_mode == "ISOLATED":
+                isolated_wallet_value = position.get("isolatedWallet")
+                if isolated_wallet_value is None or mark <= 0 or entry <= 0:
                     self.store.set_state("trading_state", "HALTED")
                     self.store.add_event(
                         "MARGIN_DATA_MISSING",
-                        {"reason": "Cannot evaluate existing isolated position", "position": position},
+                        {"reason": "Cannot verify configured isolated position margin",
+                         "position": position, "manual_review_required": True},
                         symbol,
                     )
                     return
+                isolated_wallet = Decimal(str(isolated_wallet_value))
                 position_side = Side.LONG if amount > 0 else Side.SHORT
                 position_risk = evaluate_isolated_position(
                     symbol=symbol, side=position_side, quantity=abs(amount),
@@ -206,8 +224,17 @@ class TradingEngine:
                         symbol,
                     )
                     return
-            else:
+            elif margin_mode == "CROSSED":
                 cross_positions.append((notional, schedules[symbol]))
+            else:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "MARGIN_MODE_UNKNOWN",
+                    {"symbol": symbol, "configured_mode": margin_mode or None,
+                     "manual_review_required": True},
+                    symbol,
+                )
+                return
 
         if cross_positions:
             cross_wallet = account.get("totalCrossWalletBalance")
