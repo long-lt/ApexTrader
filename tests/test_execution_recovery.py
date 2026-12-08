@@ -1,0 +1,54 @@
+from decimal import Decimal
+
+from app.binance import BinanceAPIError
+from app.execution import ExecutionService
+from app.storage import Store
+
+
+class FakeSettings:
+    orders_allowed = True
+
+
+class FakeClient:
+    settings = FakeSettings()
+
+    def __init__(self):
+        self.order = {"status": "FILLED", "executedQty": "0.01"}
+        self.amount = Decimal("0.01")
+        self.close_calls = 0
+
+    async def get_order_by_client_id(self, symbol, client_id):
+        return dict(self.order)
+
+    async def positions(self, symbol=None):
+        return [{"symbol": symbol, "positionAmt": str(self.amount)}]
+
+    async def open_algo_orders(self, symbol):
+        return []
+
+    async def get_algo_order(self, *, algo_id=None, client_algo_id=None):
+        raise BinanceAPIError("Binance HTTP 400: {'code': -2013, 'msg': 'Order does not exist'}")
+
+    async def place_market_order(self, symbol, side, quantity, client_id, *, reduce_only=False):
+        assert reduce_only is True
+        self.close_calls += 1
+        self.amount = Decimal("0")
+        return {"status": "FILLED", "executedQty": str(quantity)}
+
+
+async def test_restart_recovery_flattens_filled_unprotected_entry_and_marks_resolved(tmp_path):
+    store = Store(str(tmp_path / "bot.sqlite3"))
+    store.upsert_order(
+        client_order_id="apx_deadbeef", symbol="BTCUSDT", signal_id="deadbeef1234567890123456",
+        order_type="MARKET", side="BUY", quantity=Decimal("0.01"),
+        executed_qty=Decimal("0.01"), average_price=Decimal("50000"),
+        status="FILLED", payload={"_recovery": {"stage": "PROTECTION_PENDING"}},
+    )
+    client = FakeClient()
+    service = ExecutionService(client, store)
+
+    assert await service._recover_pending_entries() is True
+    assert client.close_calls == 1
+    assert client.amount == 0
+    assert store.pending_entry_orders() == []
+    assert store.get_order("apx_deadbeef")["payload"]["_recovery"]["stage"] == "RESOLVED_BY_RECOVERY_CLOSE"
