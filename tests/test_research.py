@@ -87,3 +87,20 @@ def test_walk_forward_fit_never_receives_test_rows():
     results = run_walk_forward(rows, train_size=4, test_size=2, fit=fit, evaluate=evaluate)
     assert len(results) == 3
     assert all(kind in {"fit", "test"} for kind, _ in seen)
+
+
+def test_backtest_does_not_charge_funding_after_a_stop_gap_exit():
+    candles = [
+        candle(0, 100, 101, 99, 100, 9),
+        candle(10, 100, 101, 99, 100, 19),
+        candle(20, 90, 94, 88, 91, 29),
+    ]
+    result = BacktestEngine().run(
+        candles,
+        [make_signal("gap-funding", 9)],
+        funding=[FundingPoint(25, Decimal("0.001"), price=Decimal("90"))],
+    )
+    assert result.trade_count == 1
+    assert result.trades[0].exit_reason == "stop_loss_gap"
+    assert result.trades[0].exit_time_ms == 20
+    assert result.total_funding == 0
