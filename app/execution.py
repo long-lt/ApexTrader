@@ -213,6 +213,7 @@ class ExecutionService:
         original_qty = Decimal(str(entry.get("origQty", decision.quantity)))
         if status in {"NEW", "PARTIALLY_FILLED"} and executed_qty < original_qty:
             cancel_error: Exception | None = None
+            self.store.set_order_recovery_stage(client_order_id, "CANCEL_REQUESTED")
             try:
                 await self.client.cancel_order(signal.symbol, client_order_id)
             except Exception as exc:
@@ -426,6 +427,21 @@ class ExecutionService:
 
             status = str(remote.get("status", "")).upper()
             if status in open_states:
+                recovery_stage = (
+                    order.get("payload", {}).get("_recovery", {}).get("stage")
+                )
+                if recovery_stage == "CANCEL_REQUESTED":
+                    self.store.set_state("trading_state", "HALTED")
+                    self.store.add_event(
+                        "PENDING_ENTRY_CANCEL_STILL_OPEN",
+                        {"client_order_id": client_id, "status": status,
+                         "reason": "Previous cancel was already submitted; refusing duplicate mutation"},
+                        symbol,
+                    )
+                    return False
+                # Persist intent before the mutation so a process restart never
+                # blindly submits a second cancel.
+                self.store.set_order_recovery_stage(client_id, "CANCEL_REQUESTED")
                 try:
                     await self.client.cancel_order(symbol, client_id)
                 except Exception:
