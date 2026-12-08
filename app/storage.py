@@ -185,6 +185,13 @@ class Store:
             ).fetchall()
         return [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
 
+    def tracked_symbols(self) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT symbol FROM orders UNION SELECT symbol FROM positions"
+            ).fetchall()
+        return {str(row["symbol"]) for row in rows}
+
     def fill_quantity_for_order(self, client_order_id: str) -> Decimal:
         with self._connect() as conn:
             rows = conn.execute(
