@@ -47,6 +47,7 @@ def parse_symbol_filters(exchange_info: dict, symbol: str) -> SymbolFilters:
         step_size=Decimal(str(lot["stepSize"])),
         min_qty=Decimal(str(lot["minQty"])),
         min_notional=min_notional,
+        max_qty=Decimal(str(lot.get("maxQty", "Infinity"))),
     )
 
 
@@ -97,7 +98,11 @@ class RiskManager:
         if notional_cap <= 0:
             return RiskDecision(False, "Total notional limit reached")
         qty_by_notional = notional_cap / signal.reference_price
-        quantity = floor_to_step(min(qty_by_risk, qty_by_notional), filters.step_size)
+        if filters.max_qty <= 0:
+            return RiskDecision(False, "Exchange maximum quantity filter is invalid")
+        quantity = floor_to_step(
+            min(qty_by_risk, qty_by_notional, filters.max_qty), filters.step_size
+        )
         notional = quantity * signal.reference_price
         actual_risk = quantity * stop_distance
         if quantity < filters.min_qty:
