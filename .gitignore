@@ -1,0 +1,13 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.py[cod]
+*.sqlite3
+*.db
+.data/
+data/
+.DS_Store
+.coverage
+htmlcov/

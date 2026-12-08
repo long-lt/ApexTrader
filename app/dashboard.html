@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ApexTrader · Demo</title>
+  <style>
+    :root{color-scheme:dark;font-family:Inter,ui-sans-serif,system-ui;background:#0b1220;color:#e5e7eb}
+    body{max-width:1100px;margin:32px auto;padding:0 18px}header{display:flex;align-items:center;justify-content:space-between;gap:16px}
+    .tag{background:#123b2d;color:#86efac;border:1px solid #166534;border-radius:999px;padding:6px 12px;font-size:12px;font-weight:700}
+    .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:14px;margin:24px 0}
+    .card{background:#111c2e;border:1px solid #26344a;border-radius:14px;padding:18px}.muted{color:#94a3b8;font-size:13px}
+    .value{font-size:26px;font-weight:700;margin-top:8px}.panel{background:#111c2e;border:1px solid #26344a;border-radius:14px;padding:18px;margin:16px 0}
+    table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:10px;border-bottom:1px solid #26344a;font-size:13px}
+    .state{font-weight:700;color:#86efac}.warn{color:#fbbf24}
+    @media(max-width:600px){header{align-items:flex-start;flex-direction:column}td,th{padding:7px;font-size:12px}}
+  </style>
+</head>
+<body>
+  <header><div><h1>ApexTrader</h1><div class="muted">Binance USDⓈ-M Futures · BTC / ETH / SOL</div></div><span class="tag">DEMO ONLY</span></header>
+  <section class="grid">
+    <div class="card"><div class="muted">Environment</div><div class="value">DEMO</div></div>
+    <div class="card"><div class="muted">Engine State</div><div class="value state" id="state">Loading…</div></div>
+    <div class="card"><div class="muted">Order Execution</div><div class="value warn" id="trading">Loading…</div></div>
+    <div class="card"><div class="muted">Watchlist</div><div class="value" id="symbols">—</div></div>
+  </section>
+  <section class="panel"><h2>Recent events</h2><table><thead><tr><th>Time</th><th>Type</th><th>Symbol</th><th>Details</th></tr></thead><tbody id="events"><tr><td colspan="4">Loading…</td></tr></tbody></table></section>
+  <p class="muted">Read-only dashboard in v0.1.0. Trading controls are intentionally not exposed on an unauthenticated web page.</p>
+<script>
+async function refresh(){
+  const [s,e]=await Promise.all([fetch('/api/status').then(r=>r.json()),fetch('/api/events?limit=50').then(r=>r.json())]);
+  document.querySelector('#state').textContent=s.state;
+  document.querySelector('#trading').textContent=s.trading_enabled?'ENABLED (DEMO)':'DISABLED';
+  document.querySelector('#symbols').textContent=s.symbols.join(', ');
+  const tbody=document.querySelector('#events');tbody.replaceChildren();
+  if(!e.length){const tr=document.createElement('tr');const td=document.createElement('td');td.colSpan=4;td.textContent='No events yet';tr.append(td);tbody.append(tr);}
+  for(const x of e){const tr=document.createElement('tr');for(const value of [x.created_at,x.event_type,x.symbol||'—',JSON.stringify(x.payload).slice(0,180)]){const td=document.createElement('td');td.textContent=String(value);tr.append(td);}tbody.append(tr);}
+}
+refresh().catch(console.error);setInterval(()=>refresh().catch(console.error),5000);
+</script>
+</body></html>
