@@ -145,8 +145,24 @@ class TradingEngine:
             )
             return
 
+        for position in active:
+            required = {"markPrice", "entryPrice", "unRealizedProfit"}
+            if required.difference(position):
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "POSITION_RISK_DATA_MISSING",
+                    {"symbol": position.get("symbol"),
+                     "missing_fields": sorted(required.difference(position)),
+                     "manual_review_required": True},
+                    str(position.get("symbol", signal.symbol)),
+                )
+                return
         current_notional = sum(
-            (abs(Decimal(str(p.get("notional", "0")))) for p in active), Decimal("0")
+            (
+                abs(Decimal(str(p["positionAmt"])) * Decimal(str(p["markPrice"])))
+                for p in active
+            ),
+            Decimal("0"),
         )
         same_symbol = any(p.get("symbol") == signal.symbol for p in active)
         filters = parse_symbol_filters(info, signal.symbol)
@@ -198,7 +214,9 @@ class TradingEngine:
             margin_mode = self.store.get_state(f"margin_mode:{symbol}", "").upper()
             if margin_mode == "ISOLATED":
                 isolated_wallet_value = position.get("isolatedWallet")
-                if isolated_wallet_value is None or mark <= 0 or entry <= 0:
+                if isolated_wallet_value in (None, ""):
+                    isolated_wallet_value = position.get("isolatedMargin")
+                if isolated_wallet_value in (None, "") or mark <= 0 or entry <= 0:
                     self.store.set_state("trading_state", "HALTED")
                     self.store.add_event(
                         "MARGIN_DATA_MISSING",
@@ -208,6 +226,15 @@ class TradingEngine:
                     )
                     return
                 isolated_wallet = Decimal(str(isolated_wallet_value))
+                if isolated_wallet <= 0:
+                    self.store.set_state("trading_state", "HALTED")
+                    self.store.add_event(
+                        "MARGIN_DATA_MISSING",
+                        {"reason": "Isolated wallet balance is non-positive",
+                         "position": position, "manual_review_required": True},
+                        symbol,
+                    )
+                    return
                 position_side = Side.LONG if amount > 0 else Side.SHORT
                 position_risk = evaluate_isolated_position(
                     symbol=symbol, side=position_side, quantity=abs(amount),
