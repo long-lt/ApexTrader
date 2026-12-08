@@ -40,8 +40,10 @@ async def lifespan(_: FastAPI):
         if telegram_task is not None:
             telegram_task.cancel()
             await asyncio.gather(telegram_task, return_exceptions=True)
-        await engine_task
-        await client.close()
+        try:
+            await engine_task
+        finally:
+            await client.close()
 
 
 app = create_api(settings, store)
