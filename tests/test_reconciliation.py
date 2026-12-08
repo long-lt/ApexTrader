@@ -1,4 +1,5 @@
 from app.reconciliation import reconcile_positions
+import pytest
 
 
 def test_position_reconciliation_accepts_matching_one_way_positions():
@@ -19,3 +20,8 @@ def test_position_reconciliation_detects_untracked_and_mismatched_positions():
     assert result.local_only == ()
     assert result.mismatched == ("BTCUSDT",)
     assert not result.consistent
+
+
+def test_position_reconciliation_fails_closed_when_position_amount_is_missing():
+    with pytest.raises(ValueError, match="omitted positionAmt"):
+        reconcile_positions([], [{"symbol": "BTCUSDT"}])
