@@ -22,7 +22,7 @@ def make_signal(signal_id, close_time, ref=100, stop=95, target=110):
 def test_backtest_enters_on_next_bar_and_resolves_same_bar_stop_first():
     candles = [
         candle(0, 100, 101, 99, 100, 9),
-        candle(10, 100, 110, 94, 100, 19),
+        candle(10, 100, 111, 94, 100, 19),
     ]
     result = BacktestEngine().run(
         candles, [make_signal("signal-1", 9)], starting_equity=Decimal("10000"),
