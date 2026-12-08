@@ -49,6 +49,7 @@ class SymbolFilters:
     step_size: Decimal
     min_qty: Decimal
     min_notional: Decimal
+    max_qty: Decimal = Decimal("Infinity")
 
 
 @dataclass(frozen=True, slots=True)
