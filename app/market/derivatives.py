@@ -8,6 +8,14 @@ ZERO = Decimal("0")
 DEFAULT_MAX_MARK_AGE_MS = 90_000
 
 
+def _optional_decimal(value: Any) -> Decimal | None:
+    try:
+        result = Decimal(str(value))
+        return result if result >= ZERO else None
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+
+
 def build_derivatives_snapshot(
     symbol: str,
     premium_index: dict[str, Any],
@@ -17,11 +25,13 @@ def build_derivatives_snapshot(
     observed_at_ms: int,
     max_mark_age_ms: int = DEFAULT_MAX_MARK_AGE_MS,
 ) -> dict[str, Any]:
-    """Normalize analytics while requiring a fresh source timestamp for mark price."""
+    """Normalize analytics, requiring a fresh premium-index mark for signal use.
+
+    Open interest and its history are optional analytics. Invalid optional data
+    is recorded as unavailable and cannot block the Hybrid strategy.
+    """
     if str(premium_index.get("symbol", symbol)) != symbol:
         raise ValueError("Premium-index symbol does not match requested symbol")
-    if open_interest is not None and str(open_interest.get("symbol", symbol)) != symbol:
-        raise ValueError("Open-interest symbol does not match requested symbol")
 
     mark = Decimal(str(premium_index["markPrice"]))
     index = Decimal(str(premium_index["indexPrice"]))
@@ -38,34 +48,51 @@ def build_derivatives_snapshot(
         raise ValueError(f"Premium-index mark data is stale or timestamp invalid (age_ms={age_ms})")
 
     interest: Decimal | None = None
+    interest_error: str | None = None
     if open_interest is not None:
-        interest = Decimal(str(open_interest["openInterest"]))
-        if interest < ZERO:
-            raise ValueError("Binance returned negative open interest")
+        if not isinstance(open_interest, dict) or str(open_interest.get("symbol", symbol)) != symbol:
+            interest_error = "symbol_mismatch_or_invalid_response"
+        else:
+            interest = _optional_decimal(open_interest.get("openInterest"))
+            if interest is None:
+                interest_error = "missing_or_invalid_open_interest"
 
-    history_rows = sorted(
-        open_interest_history or [],
-        key=lambda row: int(row.get("timestamp", 0)),
-    )
+    history_rows: list[dict[str, Any]] = []
+    for row in open_interest_history or []:
+        try:
+            timestamp = int(row["timestamp"])
+            amount = Decimal(str(row["sumOpenInterest"]))
+            notional = Decimal(str(row.get("sumOpenInterestValue", "0")))
+            if amount < ZERO or notional < ZERO:
+                continue
+            history_rows.append({
+                "timestamp": timestamp,
+                "sumOpenInterest": str(amount),
+                "sumOpenInterestValue": str(notional),
+            })
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            continue
+    history_rows.sort(key=lambda row: row["timestamp"])
     normalized_history = [
         {
-            "timestamp_ms": int(row["timestamp"]),
-            "open_interest": str(Decimal(str(row["sumOpenInterest"]))),
-            "notional_usdt": str(Decimal(str(row.get("sumOpenInterestValue", "0")))),
+            "timestamp_ms": row["timestamp"],
+            "open_interest": row["sumOpenInterest"],
+            "notional_usdt": row["sumOpenInterestValue"],
         }
         for row in history_rows
     ]
+
     oi_change_pct: Decimal | None = None
     if len(history_rows) >= 2:
-        first = Decimal(str(history_rows[0]["sumOpenInterest"]))
-        last = Decimal(str(history_rows[-1]["sumOpenInterest"]))
+        first = Decimal(history_rows[0]["sumOpenInterest"])
+        last = Decimal(history_rows[-1]["sumOpenInterest"])
         if first > ZERO:
             oi_change_pct = (last - first) / first * Decimal("100")
 
     open_interest_value: Decimal | None = None
     if interest is not None:
-        open_interest_value = Decimal(str(open_interest.get("openInterestValue", "0")))
-        if open_interest_value <= ZERO:
+        open_interest_value = _optional_decimal(open_interest.get("openInterestValue"))
+        if open_interest_value is None or open_interest_value == ZERO:
             open_interest_value = interest * mark
 
     return {
@@ -80,6 +107,8 @@ def build_derivatives_snapshot(
         "open_interest": str(interest) if interest is not None else None,
         "open_interest_notional_usdt": str(open_interest_value) if open_interest_value is not None else None,
         "open_interest_change_pct": str(oi_change_pct) if oi_change_pct is not None else None,
+        "open_interest_available": interest is not None,
+        "open_interest_error": interest_error,
         "open_interest_history": normalized_history,
         "open_interest_history_available": bool(normalized_history),
         "data_source": "Binance USD-M public market data",
