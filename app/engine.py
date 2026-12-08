@@ -194,14 +194,27 @@ class TradingEngine:
                 cross_positions.append((notional, schedules[symbol]))
 
         if cross_positions:
+            cross_wallet = account.get("totalCrossWalletBalance")
+            cross_unrealized = account.get("totalCrossUnPnl")
+            if cross_wallet is None or cross_unrealized is None:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "CROSS_MARGIN_BALANCE_MISSING",
+                    {"reason": "Account response omitted totalCrossWalletBalance or totalCrossUnPnl",
+                     "manual_review_required": True},
+                    signal.symbol,
+                )
+                return
+            cross_margin_balance = Decimal(str(cross_wallet)) + Decimal(str(cross_unrealized))
             maintenance, margin_ratio = cross_margin_health(
-                margin_balance=equity, positions=cross_positions
+                margin_balance=cross_margin_balance, positions=cross_positions
             )
             if margin_ratio >= Decimal("0.75"):
                 self.store.set_state("trading_state", "RISK_LOCKED")
                 self.store.add_event(
                     "CROSS_MARGIN_WARNING",
-                    {"maintenance_margin": maintenance, "margin_ratio": margin_ratio},
+                    {"cross_margin_balance": cross_margin_balance,
+                     "maintenance_margin": maintenance, "margin_ratio": margin_ratio},
                     signal.symbol,
                 )
                 return

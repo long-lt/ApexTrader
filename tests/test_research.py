@@ -37,6 +37,17 @@ def test_backtest_enters_on_next_bar_and_resolves_same_bar_stop_first():
     assert result.ending_equity < result.starting_equity
 
 
+def test_backtest_stop_gap_uses_bar_open_not_stale_stop_trigger():
+    candles = [
+        candle(0, 100, 101, 99, 100, 9),
+        candle(10, 90, 94, 88, 91, 19),
+    ]
+    result = BacktestEngine().run(candles, [make_signal("gap", 9)])
+    assert result.trade_count == 1
+    assert result.trades[0].exit_reason == "stop_loss_gap"
+    assert result.trades[0].exit_price < Decimal("90")
+
+
 def test_backtest_does_not_replay_signals_that_arrived_while_a_position_was_open():
     candles = [
         candle(0, 100, 101, 99, 100, 9),

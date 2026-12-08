@@ -66,6 +66,7 @@ class BacktestEngine:
     """Single-position OHLC simulator; entries occur no earlier than the next bar.
 
     Same-bar stop/target ambiguity is resolved against the strategy (stop first).
+    Stop gaps are filled at the next bar's open, not at the missed trigger price.
     Funding is charged/credited only for funding timestamps inside the holding period.
     Liquidation is an estimate based on the selected maintenance bracket, not an
     exchange-exact simulation of fees, insurance-fund rules, or account liquidation.
@@ -125,8 +126,6 @@ class BacktestEngine:
             while signal_index < len(signal_rows) and signal_rows[signal_index].candle_close_time < candle.open_time:
                 candidate = signal_rows[signal_index]
                 signal_index += 1
-                # Signals that appeared while a position was open are discarded,
-                # rather than being executed later using stale market information.
                 if position is None and available_signal is None:
                     available_signal = candidate
 
@@ -173,7 +172,7 @@ class BacktestEngine:
                 if candle.open <= position.liquidation_price:
                     exit_price, reason = candle.open, "liquidation_gap"
                 elif candle.open <= position.stop_price:
-                    exit_price, reason = position.stop_price, "stop_loss"
+                    exit_price, reason = candle.open, "stop_loss_gap"
                 elif candle.open >= position.take_profit_price:
                     exit_price, reason = position.take_profit_price, "take_profit"
                 elif candle.low <= position.stop_price:
@@ -186,7 +185,7 @@ class BacktestEngine:
                 if candle.open >= position.liquidation_price:
                     exit_price, reason = candle.open, "liquidation_gap"
                 elif candle.open >= position.stop_price:
-                    exit_price, reason = position.stop_price, "stop_loss"
+                    exit_price, reason = candle.open, "stop_loss_gap"
                 elif candle.open <= position.take_profit_price:
                     exit_price, reason = position.take_profit_price, "take_profit"
                 elif candle.high >= position.stop_price:
