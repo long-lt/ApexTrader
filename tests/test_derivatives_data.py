@@ -18,6 +18,7 @@ def test_build_derivatives_snapshot_calculates_basis_and_open_interest_change():
             "indexPrice": "100",
             "lastFundingRate": "0.0001",
             "nextFundingTime": 1800000000000,
+            "time": 3000,
         },
         {"symbol": "BTCUSDT", "openInterest": "10"},
         [
@@ -31,6 +32,21 @@ def test_build_derivatives_snapshot_calculates_basis_and_open_interest_change():
     assert Decimal(snapshot["open_interest_notional_usdt"]) == Decimal("1010")
     assert Decimal(snapshot["open_interest_change_pct"]) == Decimal("25")
     assert snapshot["open_interest_history_available"] is True
+
+
+def test_build_derivatives_snapshot_allows_missing_open_interest_but_rejects_stale_mark():
+    fresh = {
+        "symbol": "BTCUSDT", "markPrice": "101", "indexPrice": "100",
+        "lastFundingRate": "0.0001", "nextFundingTime": 0, "time": 3000,
+    }
+    snapshot = build_derivatives_snapshot(
+        "BTCUSDT", fresh, None, [], observed_at_ms=3000
+    )
+    assert snapshot["open_interest"] is None
+    assert snapshot["open_interest_notional_usdt"] is None
+    stale = dict(fresh, time=1)
+    with pytest.raises(ValueError, match="stale"):
+        build_derivatives_snapshot("BTCUSDT", stale, None, [], observed_at_ms=200000)
 
 
 def test_build_derivatives_snapshot_rejects_symbol_mismatch_and_invalid_prices():
@@ -71,7 +87,7 @@ async def test_binance_derivatives_market_data_fetches_mark_funding_and_open_int
         if request.url.path.endswith("/premiumIndex"):
             return httpx.Response(200, json={
                 "symbol": "BTCUSDT", "markPrice": "101", "indexPrice": "100",
-                "lastFundingRate": "0.0001", "nextFundingTime": 1800000000000,
+                "lastFundingRate": "0.0001", "nextFundingTime": 1800000000000, "time": 3000,
             })
         if request.url.path.endswith("/openInterest") and "/futures/data/" not in request.url.path:
             return httpx.Response(200, json={"symbol": "BTCUSDT", "openInterest": "10"})
