@@ -46,6 +46,20 @@ def test_symbol_position_and_position_count_limits():
     assert not rm.approve(signal(), open_positions=0, symbol_has_position=True, **kwargs).approved
 
 
+def test_max_quantity_filter_caps_position_size():
+    limited = SymbolFilters(
+        Decimal("0.1"), Decimal("0.001"), Decimal("0.001"), Decimal("5"), Decimal("2")
+    )
+    decision = RiskManager().approve(
+        signal(), equity=Decimal("10000"), available_balance=Decimal("10000"), leverage=2,
+        daily_pnl=Decimal("0"), weekly_pnl=Decimal("0"), high_water_equity=Decimal("10000"),
+        open_positions=0, current_total_notional=Decimal("0"), current_total_risk=Decimal("0"),
+        symbol_has_position=False, filters=limited,
+    )
+    assert decision.approved
+    assert decision.quantity == Decimal("2")
+
+
 def test_insufficient_initial_margin_is_rejected():
     decision = RiskManager().approve(
         signal(), equity=Decimal("10000"), available_balance=Decimal("100"), leverage=2,
