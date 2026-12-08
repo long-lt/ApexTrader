@@ -178,7 +178,8 @@ class Store:
                 SELECT * FROM orders
                 WHERE order_type='MARKET' AND (
                     status IN ('SUBMITTING', 'UNKNOWN', 'NEW', 'PARTIALLY_FILLED')
-                    OR json_extract(payload, '$._recovery.stage') IN ('SUBMITTING', 'PROTECTION_PENDING')
+                    OR json_extract(payload, '$._recovery.stage') IN
+                       ('SUBMITTING', 'CANCEL_REQUESTED', 'PROTECTION_PENDING')
                 )
                 ORDER BY updated_at, client_order_id
                 """
@@ -212,16 +213,17 @@ class Store:
     ) -> bool:
         with self._connect() as conn:
             existing = conn.execute(
-                "SELECT quantity, price, commission FROM fills WHERE symbol=? AND trade_id=?",
+                "SELECT client_order_id, quantity, price, commission FROM fills WHERE symbol=? AND trade_id=?",
                 (symbol, trade_id),
             ).fetchone()
             if existing is not None:
-                expected = (str(quantity), str(price), str(commission))
-                actual = (
-                    str(existing["quantity"]), str(existing["price"]),
-                    str(existing["commission"]),
+                numeric_match = (
+                    existing["client_order_id"] == client_order_id
+                    and Decimal(str(existing["quantity"])) == quantity
+                    and Decimal(str(existing["price"])) == price
+                    and Decimal(str(existing["commission"])) == commission
                 )
-                if actual != expected:
+                if not numeric_match:
                     raise ValueError(f"Conflicting duplicate fill {symbol}:{trade_id}")
                 return False
             cursor = conn.execute(
