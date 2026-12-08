@@ -48,6 +48,20 @@ def test_pending_entry_orders_and_fill_deduplication_are_durable(tmp_path):
         payload={"id": 1},
     )
     assert store.fill_quantity_for_order("apx-pending") == Decimal("0.01")
+    # Decimal values with different textual scales are the same fill.
+    assert not store.add_fill(
+        trade_id="trade-1", client_order_id="apx-pending", symbol="BTCUSDT",
+        quantity=Decimal("0.0100"), price=Decimal("50000.00"), commission=Decimal("0.100"),
+        payload={"id": 1},
+    )
+    with pytest.raises(ValueError, match="Conflicting duplicate fill"):
+        store.add_fill(
+            trade_id="trade-1", client_order_id="apx-pending", symbol="BTCUSDT",
+            quantity=Decimal("0.02"), price=Decimal("50000"), commission=Decimal("0.1"),
+            payload={"id": 1},
+        )
+    store.set_order_recovery_stage("apx-pending", "CANCEL_REQUESTED")
+    assert [row["client_order_id"] for row in store.pending_entry_orders()] == ["apx-pending"]
 
     store.set_order_recovery_stage("apx-pending", "PROTECTED")
     assert store.pending_entry_orders() == []
