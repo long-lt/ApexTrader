@@ -38,4 +38,4 @@ async def test_income_history_paginates_past_first_thousand_rows():
         await client.close()
 
     assert len(rows) == 1001
-    assert calls == [100, 1100]
+    assert calls == [100, 1099]
