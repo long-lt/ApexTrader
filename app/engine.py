@@ -52,12 +52,18 @@ class TradingEngine:
             )
         )
         self.execution = ExecutionService(client, store)
+        self.entry_lock = asyncio.Lock()
+        self.stop_event = asyncio.Event()
 
     async def scan_once(self) -> list[dict]:
         results: list[dict] = []
         if self.store.get_state("trading_state", "RUNNING") in {"PAUSED", "RISK_LOCKED", "HALTED"}:
             return results
         for symbol in self.settings.symbol_list:
+            if self.stop_event.is_set() or self.store.get_state(
+                "trading_state", "RUNNING"
+            ) in {"PAUSED", "RISK_LOCKED", "HALTED"}:
+                break
             try:
                 h1_raw, m15_raw, derivatives_raw, book = await asyncio.gather(
                     self.client.klines(symbol, "1h", 260),
@@ -284,10 +290,29 @@ class TradingEngine:
              "maintenance_margin": margin_decision.risk.maintenance_margin},
             signal.symbol,
         )
-        await self.execution.execute(signal, decision)
+        # Synchronize the final state check with Telegram pause/kill commands.
+        # The lock is held until the entry is either rejected or fully protected.
+        async with self.entry_lock:
+            state = self.store.get_state("trading_state", "RUNNING")
+            if self.stop_event.is_set() or state in {"PAUSED", "RISK_LOCKED", "HALTED"}:
+                self.store.add_event(
+                    "ENTRY_SUPPRESSED",
+                    {"reason": "Trading state changed before order submission", "state": state},
+                    signal.symbol,
+                )
+                return
+            await self.execution.execute(signal, decision)
+
+    async def request_stop(self) -> None:
+        """Block new entries and wait for any in-flight entry/protection sequence."""
+        async with self.entry_lock:
+            state = self.store.get_state("trading_state", "RUNNING")
+            if state not in {"HALTED", "RISK_LOCKED"}:
+                self.store.set_state("trading_state", "PAUSED")
+            self.stop_event.set()
 
     async def run_forever(self) -> None:
-        while True:
+        while not self.stop_event.is_set():
             if self.settings.orders_allowed:
                 try:
                     await self.execution.reconcile()
@@ -295,5 +320,12 @@ class TradingEngine:
                     logger.exception("Exchange reconciliation failed; locking new entries")
                     self.store.set_state("trading_state", "HALTED")
                     self.store.add_event("RECONCILIATION_ERROR", {"manual_review_required": True})
-            await self.scan_once()
-            await asyncio.sleep(self.settings.poll_seconds)
+            if not self.stop_event.is_set():
+                await self.scan_once()
+            if not self.stop_event.is_set():
+                try:
+                    await asyncio.wait_for(
+                        self.stop_event.wait(), timeout=self.settings.poll_seconds
+                    )
+                except TimeoutError:
+                    pass
