@@ -35,7 +35,7 @@ def test_current_unclosed_candle_is_ignored():
 def test_strategy_emits_long_signal_only_after_a_fresh_breakout_candle_closes():
     h1 = make_candles(230, 3_600_000, start=100, step=0.1)
     m15 = make_candles(920, 900_000, start=100, step=0.025)
-    closes = [Decimal("123") - Decimal("0.1") * index for index in range(20)] + [Decimal("123.2")]
+    closes = [Decimal("123") - Decimal("0.25") * index for index in range(20)] + [Decimal("123.2")]
     first = len(m15) - len(closes)
     for offset, close in enumerate(closes):
         index = first + offset
