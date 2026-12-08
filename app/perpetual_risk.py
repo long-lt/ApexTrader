@@ -68,6 +68,36 @@ class MaintenanceSchedule:
     def maintenance_margin(self, notional: Decimal) -> Decimal:
         return self.bracket_for(notional).maintenance_margin(notional)
 
+    def liquidation_price(
+        self,
+        *,
+        side: Side,
+        quantity: Decimal,
+        entry_price: Decimal,
+        isolated_wallet: Decimal,
+    ) -> Decimal:
+        """Solve maintenance equality per tier and accept only a self-consistent tier."""
+        if quantity <= ZERO or entry_price <= ZERO or isolated_wallet < ZERO:
+            raise ValueError("Invalid quantity, entry price, or isolated wallet")
+        for bracket in self.brackets:
+            if side is Side.LONG:
+                denominator = quantity * (Decimal("1") - bracket.maintenance_rate)
+                candidate = (
+                    quantity * entry_price - isolated_wallet - bracket.cumulative
+                ) / denominator
+            else:
+                denominator = quantity * (Decimal("1") + bracket.maintenance_rate)
+                candidate = (
+                    isolated_wallet + quantity * entry_price + bracket.cumulative
+                ) / denominator
+            candidate = max(ZERO, candidate)
+            candidate_notional = quantity * candidate
+            if bracket.notional_floor <= candidate_notional <= bracket.notional_cap:
+                return candidate
+        raise ValueError(
+            f"No self-consistent liquidation bracket found for {self.symbol}"
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class PositionRisk:
@@ -105,13 +135,12 @@ def evaluate_isolated_position(
                                 else quantity * (entry_price - mark_price))
     ratio = maintenance / equity if equity > ZERO else Decimal("Infinity")
 
+    liquidation = schedule.liquidation_price(
+        side=side, quantity=quantity, entry_price=entry_price, isolated_wallet=isolated_wallet
+    )
     if side is Side.LONG:
-        denominator = quantity * (Decimal("1") - bracket.maintenance_rate)
-        liquidation = (quantity * entry_price - isolated_wallet - bracket.cumulative) / denominator
         distance = (mark_price - liquidation) / mark_price
     else:
-        denominator = quantity * (Decimal("1") + bracket.maintenance_rate)
-        liquidation = (isolated_wallet + quantity * entry_price + bracket.cumulative) / denominator
         distance = (liquidation - mark_price) / mark_price
 
     return PositionRisk(
