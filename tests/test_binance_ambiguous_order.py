@@ -18,6 +18,39 @@ def settings():
 
 
 @pytest.mark.asyncio
+async def test_remote_protocol_error_is_unknown_and_not_retried():
+    calls = 0
+
+    async def handler(_request):
+        nonlocal calls
+        calls += 1
+        raise httpx.RemoteProtocolError("connection dropped after request")
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = BinanceFuturesClient(settings(), http=http)
+    try:
+        with pytest.raises(OrderOutcomeUnknown):
+            await client.place_market_order("BTCUSDT", "BUY", Decimal("0.01"), "apx-protocol")
+        assert calls == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_invalid_json_after_order_mutation_is_unknown():
+    async def handler(_request):
+        return httpx.Response(200, content=b"{malformed")
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = BinanceFuturesClient(settings(), http=http)
+    try:
+        with pytest.raises(OrderOutcomeUnknown):
+            await client.place_market_order("BTCUSDT", "BUY", Decimal("0.01"), "apx-json")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_http_503_unknown_order_outcome_is_not_treated_as_rejection():
     async def handler(_request):
         return httpx.Response(
