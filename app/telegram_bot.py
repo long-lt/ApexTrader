@@ -46,8 +46,9 @@ class TelegramController:
                         await self._handle(client, message.get("chat", {}).get("id"), text)
                 except asyncio.CancelledError:
                     raise
-                except Exception:
-                    logger.exception("Telegram polling failed")
+                except Exception as exc:
+                    # Exception messages may embed the request URL, which contains the bot token.
+                    logger.warning("Telegram polling failed (%s)", type(exc).__name__)
                     await asyncio.sleep(3)
 
     async def _handle(self, client: httpx.AsyncClient, chat_id: int | None, command: str) -> None:
