@@ -13,6 +13,18 @@ class HybridStrategy:
     def __init__(self, max_stop_distance_pct: Decimal = Decimal("0.025")) -> None:
         self.max_stop_distance_pct = max_stop_distance_pct
 
+    @staticmethod
+    def _fresh_contiguous(candles: list[Candle], interval_ms: int, now_ms: int) -> bool:
+        if len(candles) < 2:
+            return False
+        if any(
+            candles[i].open_time - candles[i - 1].open_time != interval_ms
+            for i in range(1, len(candles))
+        ):
+            return False
+        age_ms = now_ms - (candles[-1].close_time + 1)
+        return 0 <= age_ms <= interval_ms * 2
+
     def evaluate(
         self,
         symbol: str,
@@ -26,7 +38,12 @@ class HybridStrategy:
         m15 = [c for c in candles_15m if c.close_time < now_ms]
         if len(h1) < 205 or len(m15) < 30 or mark_price <= 0:
             return None
-        h = add_indicators(candle_frame(h1)).dropna()
+        if not self._fresh_contiguous(h1, 3_600_000, now_ms):
+            return None
+        if not self._fresh_contiguous(m15, 900_000, now_ms):
+            return None
+        # The trend filter uses only EMA50/EMA200; hourly RSI is not a strategy gate.
+        h = add_indicators(candle_frame(h1)).dropna(subset=["ema50", "ema200"])
         m = add_indicators(candle_frame(m15)).dropna()
         if len(h) < 2 or len(m) < 2:
             return None
