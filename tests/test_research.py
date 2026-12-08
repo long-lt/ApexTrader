@@ -40,7 +40,8 @@ def test_backtest_enters_on_next_bar_and_resolves_same_bar_stop_first():
 def test_backtest_stop_gap_uses_bar_open_not_stale_stop_trigger():
     candles = [
         candle(0, 100, 101, 99, 100, 9),
-        candle(10, 90, 94, 88, 91, 19),
+        candle(10, 100, 101, 99, 100, 19),
+        candle(20, 90, 94, 88, 91, 29),
     ]
     result = BacktestEngine().run(candles, [make_signal("gap", 9)])
     assert result.trade_count == 1
