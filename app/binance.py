@@ -17,7 +17,7 @@ class BinanceAPIError(RuntimeError):
 
 
 class OrderOutcomeUnknown(BinanceAPIError):
-    """A timed-out order request must be reconciled; never blindly resubmitted."""
+    """An order may have reached Binance; query it by client ID before any retry."""
 
 
 class BinanceFuturesClient:
@@ -45,6 +45,12 @@ class BinanceFuturesClient:
         signature = hmac.new(secret.encode(), query.encode(), hashlib.sha256).hexdigest()
         return f"{query}&signature={signature}"
 
+    @staticmethod
+    def _is_order_mutation(method: str, path: str) -> bool:
+        return method.upper() in {"POST", "PUT", "DELETE"} and path in {
+            "/fapi/v1/order", "/fapi/v1/algoOrder"
+        }
+
     async def request(
         self, method: str, path: str, params: dict[str, Any] | None = None, *, signed: bool = False
     ) -> Any:
@@ -61,14 +67,26 @@ class BinanceFuturesClient:
         try:
             response = await self._http.request(method, url, headers=headers)
         except (httpx.TimeoutException, httpx.NetworkError) as exc:
-            if signed and method.upper() in {"POST", "PUT", "DELETE"} and path.endswith(("/order", "/algoOrder")):
-                raise OrderOutcomeUnknown("Order request timed out; reconcile by client ID before retry") from exc
+            if signed and self._is_order_mutation(method, path):
+                raise OrderOutcomeUnknown(
+                    "Order mutation timed out; reconcile by the supplied client ID before retry"
+                ) from exc
             raise BinanceAPIError(f"Network error calling Binance: {exc}") from exc
         if response.is_error:
             try:
                 detail = response.json()
             except ValueError:
                 detail = response.text[:500]
+            if signed and self._is_order_mutation(method, path):
+                code = detail.get("code") if isinstance(detail, dict) else None
+                message = str(detail.get("msg", "")) if isinstance(detail, dict) else str(detail)
+                unknown_503 = response.status_code == 503 and (
+                    "Unknown error, please check your request" in message
+                )
+                if response.status_code == 408 or code in {-1006, -1007} or unknown_503:
+                    raise OrderOutcomeUnknown(
+                        f"Binance returned ambiguous order outcome ({response.status_code}, {code}): {message}"
+                    )
             raise BinanceAPIError(f"Binance HTTP {response.status_code}: {detail}")
         try:
             return response.json()
@@ -97,52 +115,105 @@ class BinanceFuturesClient:
     async def open_orders(self, symbol: str | None = None) -> list[dict[str, Any]]:
         return await self.request("GET", "/fapi/v1/openOrders", {"symbol": symbol}, signed=True)
 
-    async def income_history(self, start_time_ms: int) -> list[dict[str, Any]]:
-        return await self.request("GET", "/fapi/v1/income", {"startTime": start_time_ms, "limit": 1000}, signed=True)
+    async def open_algo_orders(self, symbol: str) -> list[dict[str, Any]]:
+        return await self.request("GET", "/fapi/v1/openAlgoOrders", {"symbol": symbol}, signed=True)
+
+    async def get_algo_order(
+        self, *, algo_id: str | int | None = None, client_algo_id: str | None = None
+    ) -> dict[str, Any]:
+        if algo_id is None and not client_algo_id:
+            raise ValueError("algo_id or client_algo_id is required")
+        return await self.request(
+            "GET", "/fapi/v1/algoOrder",
+            {"algoId": algo_id, "clientAlgoId": client_algo_id}, signed=True,
+        )
+
+    async def leverage_brackets(self, symbol: str) -> list[dict[str, Any]]:
+        return await self.request("GET", "/fapi/v1/leverageBracket", {"symbol": symbol}, signed=True)
+
+    async def user_trades_for_order(self, symbol: str, order_id: int) -> list[dict[str, Any]]:
+        """Read actual fills for one just-created order, rather than relying on RESULT response fields."""
+        return await self.request(
+            "GET", "/fapi/v1/userTrades",
+            {"symbol": symbol, "orderId": order_id, "limit": 1000}, signed=True,
+        )
+
+    async def income_history(
+        self, start_time_ms: int, end_time_ms: int | None = None, *, max_pages: int = 100
+    ) -> list[dict[str, Any]]:
+        """Fetch all income pages; refuse a silently truncated ledger."""
+        cursor = start_time_ms
+        collected: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for _ in range(max_pages):
+            rows = await self.request(
+                "GET", "/fapi/v1/income",
+                {"startTime": cursor, "endTime": end_time_ms, "limit": 1000}, signed=True,
+            )
+            if not isinstance(rows, list):
+                raise BinanceAPIError("Binance income history response was not a list")
+            for row in rows:
+                identity = (
+                    row.get("tranId"), row.get("time"), row.get("symbol"),
+                    row.get("incomeType"), row.get("income"),
+                )
+                if identity not in seen:
+                    seen.add(identity)
+                    collected.append(row)
+            if len(rows) < 1000:
+                return collected
+            latest_time = max(int(row.get("time", cursor)) for row in rows)
+            next_cursor = latest_time + 1
+            if next_cursor <= cursor:
+                raise BinanceAPIError("Income history pagination did not advance; ledger is incomplete")
+            cursor = next_cursor
+            if end_time_ms is not None and cursor > end_time_ms:
+                return collected
+        raise BinanceAPIError("Income history exceeded pagination safety limit; refusing partial ledger")
 
     async def prepare_symbol(self, symbol: str, leverage: int) -> None:
         """Enforce one-way mode and isolated margin before opening a Demo position."""
         mode = await self.request("GET", "/fapi/v1/positionSide/dual", signed=True)
         if str(mode.get("dualSidePosition", "false")).lower() == "true":
-            raise BinanceAPIError("Account is in Hedge Mode; ApexTrader v0.1 requires One-way Mode")
+            raise BinanceAPIError("Account is in Hedge Mode; ApexTrader requires One-way Mode")
         try:
             await self.request("POST", "/fapi/v1/marginType", {"symbol": symbol, "marginType": "ISOLATED"}, signed=True)
         except BinanceAPIError as exc:
-            # Binance returns -4046 when the symbol is already using the requested margin type.
             if "-4046" not in str(exc) and "No need to change margin type" not in str(exc):
                 raise
         await self.request("POST", "/fapi/v1/leverage", {"symbol": symbol, "leverage": leverage}, signed=True)
 
-    async def place_market_order(self, symbol: str, side: str, quantity: Decimal, client_id: str, *, reduce_only: bool = False) -> dict[str, Any]:
+    async def place_market_order(
+        self, symbol: str, side: str, quantity: Decimal, client_id: str, *, reduce_only: bool = False
+    ) -> dict[str, Any]:
         if not self.settings.orders_allowed:
             raise BinanceAPIError("Order submission is locked; enable Demo trading and acknowledge Demo orders")
         params: dict[str, Any] = {
-            "symbol": symbol,
-            "side": side,
-            "type": "MARKET",
-            "quantity": format(quantity, "f"),
-            "newClientOrderId": client_id,
+            "symbol": symbol, "side": side, "type": "MARKET",
+            "quantity": format(quantity, "f"), "newClientOrderId": client_id,
             "newOrderRespType": "RESULT",
         }
         if reduce_only:
             params["reduceOnly"] = "true"
         return await self.request("POST", "/fapi/v1/order", params, signed=True)
 
-    async def place_close_position_algo(self, symbol: str, side: str, order_type: str, trigger_price: Decimal, client_id: str) -> dict[str, Any]:
+    async def cancel_order(self, symbol: str, client_order_id: str) -> dict[str, Any]:
+        return await self.request(
+            "DELETE", "/fapi/v1/order",
+            {"symbol": symbol, "origClientOrderId": client_order_id}, signed=True,
+        )
+
+    async def place_close_position_algo(
+        self, symbol: str, side: str, order_type: str, trigger_price: Decimal, client_id: str
+    ) -> dict[str, Any]:
         if not self.settings.orders_allowed:
             raise BinanceAPIError("Algo order submission is locked")
         if order_type not in {"STOP_MARKET", "TAKE_PROFIT_MARKET"}:
             raise ValueError("Unsupported protective order type")
         params = {
-            "algoType": "CONDITIONAL",
-            "symbol": symbol,
-            "side": side,
-            "type": order_type,
-            "triggerPrice": format(trigger_price, "f"),
-            "workingType": "MARK_PRICE",
-            "closePosition": "true",
-            "priceProtect": "TRUE",
-            "clientAlgoId": client_id,
+            "algoType": "CONDITIONAL", "symbol": symbol, "side": side, "type": order_type,
+            "triggerPrice": format(trigger_price, "f"), "workingType": "MARK_PRICE",
+            "closePosition": "true", "priceProtect": "TRUE", "clientAlgoId": client_id,
         }
         return await self.request("POST", "/fapi/v1/algoOrder", params, signed=True)
 

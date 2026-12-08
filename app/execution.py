@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import logging
-import uuid
 from decimal import Decimal
+from typing import Any
 
-from app.binance import BinanceFuturesClient
-from app.models import RiskDecision, TradingSignal
+from app.binance import BinanceAPIError, BinanceFuturesClient, OrderOutcomeUnknown
+from app.models import RiskDecision, Side, TradingSignal
+from app.order_lifecycle import OrderLifecycle, OrderState
+from app.reconciliation import reconcile_positions
+from app.risk import parse_symbol_filters, round_to_tick
 from app.storage import Store
 
 logger = logging.getLogger(__name__)
@@ -16,68 +19,408 @@ class ExecutionService:
         self.client = client
         self.store = store
 
-    async def execute(self, signal: TradingSignal, decision: RiskDecision) -> dict:
+    def _save_entry_order(
+        self, signal: TradingSignal, client_id: str, decision: RiskDecision,
+        lifecycle: OrderLifecycle, entry: dict[str, Any] | None = None,
+    ) -> None:
+        row = entry or {}
+        self.store.upsert_order(
+            client_order_id=client_id, symbol=signal.symbol, signal_id=signal.signal_id,
+            order_type="MARKET", side=signal.side.entry_order_side,
+            quantity=decision.quantity,
+            executed_qty=Decimal(str(row.get("executedQty", "0"))),
+            average_price=Decimal(str(row.get("avgPrice", "0") or "0")),
+            status=lifecycle.state.value, payload=row,
+        )
+
+    async def _place_algo_or_resolve(
+        self, symbol: str, side: str, order_type: str, trigger_price: Decimal, client_id: str
+    ) -> dict[str, Any]:
+        try:
+            return await self.client.place_close_position_algo(
+                symbol, side, order_type, trigger_price, client_id
+            )
+        except OrderOutcomeUnknown as exc:
+            # Never send a second POST. Query the Algo client ID to discover the first result.
+            try:
+                result = await self.client.get_algo_order(client_algo_id=client_id)
+            except Exception as lookup_error:
+                raise OrderOutcomeUnknown(
+                    f"{order_type} outcome unknown and Algo lookup failed; trading must halt"
+                ) from lookup_error
+            status = str(result.get("algoStatus", "")).upper()
+            if status != "NEW":
+                raise OrderOutcomeUnknown(
+                    f"{order_type} lookup returned non-open state {status or 'missing'}"
+                ) from exc
+            return result
+
+    async def _cancel_known_protection(self, symbol: str, client_ids: set[str]) -> None:
+        if not client_ids:
+            return
+        orders = await self.client.open_algo_orders(symbol)
+        for order in orders:
+            client_id = str(order.get("clientAlgoId", ""))
+            if client_id not in client_ids or str(order.get("algoStatus", "")).upper() != "NEW":
+                continue
+            algo_id = order.get("algoId")
+            if algo_id is None:
+                raise RuntimeError(f"Cannot cancel protection {client_id}: missing algoId")
+            try:
+                await self.client.cancel_algo_order(symbol, algo_id)
+            except OrderOutcomeUnknown:
+                current = await self.client.get_algo_order(algo_id=algo_id)
+                if str(current.get("algoStatus", "")).upper() == "NEW":
+                    raise RuntimeError(f"Cancel outcome unknown for active protection {client_id}")
+
+    async def _emergency_close_and_verify(
+        self, symbol: str, exit_side: str, quantity: Decimal, client_id: str
+    ) -> bool:
+        try:
+            await self.client.place_market_order(
+                symbol, exit_side, quantity, client_id, reduce_only=True
+            )
+        except OrderOutcomeUnknown:
+            # Resolve ambiguity; never repeat an emergency close blindly.
+            await self.client.get_order_by_client_id(symbol, client_id)
+        positions = await self.client.positions()
+        amount = next(
+            (
+                Decimal(str(row.get("positionAmt", "0")))
+                for row in positions if row.get("symbol") == symbol
+            ),
+            Decimal("0"),
+        )
+        return amount == Decimal("0")
+
+    async def execute(self, signal: TradingSignal, decision: RiskDecision) -> dict[str, Any]:
         if not decision.approved:
             raise ValueError(f"Risk decision rejected: {decision.reason}")
         if not self.client.settings.orders_allowed:
             raise RuntimeError("Demo order execution is disabled by configuration")
+
         await self.client.prepare_symbol(signal.symbol, self.client.settings.leverage)
         client_order_id = f"apx_{signal.signal_id[:20]}"
-        self.store.add_event("ORDER_SUBMITTING", {"signal_id": signal.signal_id, "side": signal.side.value, "qty": decision.quantity}, signal.symbol)
-        # A timeout from this call is UNKNOWN. The adapter deliberately does not retry it.
-        entry = await self.client.place_market_order(
-            signal.symbol, signal.side.entry_order_side, decision.quantity, client_order_id
+        lifecycle = OrderLifecycle()
+        lifecycle.transition(OrderState.SUBMITTING)
+        self._save_entry_order(signal, client_order_id, decision, lifecycle)
+        self.store.add_event(
+            "ORDER_SUBMITTING",
+            {"signal_id": signal.signal_id, "side": signal.side.value, "qty": decision.quantity,
+             "client_order_id": client_order_id},
+            signal.symbol,
         )
-        executed_qty = Decimal(str(entry.get("executedQty", decision.quantity)))
-        avg_price = Decimal(str(entry.get("avgPrice") or signal.reference_price))
-        if executed_qty <= 0:
-            raise RuntimeError("Entry order returned no executed quantity; reconcile on Binance")
-        exit_side = signal.side.exit_order_side
-        stop_id = f"apxs_{uuid.uuid4().hex[:20]}"
-        take_id = f"apxt_{uuid.uuid4().hex[:20]}"
-        stop_created = False
-        stop = None
+
         try:
-            stop = await self.client.place_close_position_algo(
-                signal.symbol, exit_side, "STOP_MARKET", signal.stop_price, stop_id
+            entry = await self.client.place_market_order(
+                signal.symbol, signal.side.entry_order_side, decision.quantity, client_order_id
             )
-            stop_created = str(stop.get("algoStatus", "NEW")).upper() == "NEW"
-            if not stop_created:
+        except OrderOutcomeUnknown as exc:
+            lifecycle.transition(OrderState.UNKNOWN)
+            self._save_entry_order(signal, client_order_id, decision, lifecycle, {"error": str(exc)})
+            self.store.add_event(
+                "ORDER_OUTCOME_UNKNOWN",
+                {"client_order_id": client_order_id, "action": "query_by_client_order_id_only"},
+                signal.symbol,
+            )
+            try:
+                entry = await self.client.get_order_by_client_id(signal.symbol, client_order_id)
+            except Exception as lookup_error:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "ORDER_RECONCILIATION_REQUIRED",
+                    {"client_order_id": client_order_id, "lookup_error": str(lookup_error),
+                     "manual_review_required": True},
+                    signal.symbol,
+                )
+                raise OrderOutcomeUnknown(
+                    "Order outcome remains unknown; trading halted. Do not resubmit automatically."
+                ) from lookup_error
+        except BinanceAPIError as exc:
+            lifecycle.transition(OrderState.REJECTED)
+            self._save_entry_order(signal, client_order_id, decision, lifecycle, {"error": str(exc)})
+            self.store.add_event("ORDER_REJECTED", {"error": str(exc)}, signal.symbol)
+            raise
+
+        status_map = {
+            "NEW": OrderState.NEW,
+            "PARTIALLY_FILLED": OrderState.PARTIALLY_FILLED,
+            "FILLED": OrderState.FILLED,
+            "CANCELED": OrderState.CANCELED,
+            "EXPIRED": OrderState.CANCELED,
+            "REJECTED": OrderState.REJECTED,
+        }
+        status = str(entry.get("status", "")).upper()
+        target_state = status_map.get(status)
+        if target_state is None:
+            self.store.set_state("trading_state", "HALTED")
+            raise RuntimeError(f"Unrecognized entry order status: {status or 'missing'}")
+        if target_state != lifecycle.state:
+            lifecycle.transition(target_state)
+
+        executed_qty = Decimal(str(entry.get("executedQty", "0")))
+        original_qty = Decimal(str(entry.get("origQty", decision.quantity)))
+        if status in {"NEW", "PARTIALLY_FILLED"} and executed_qty < original_qty:
+            cancel_error: Exception | None = None
+            try:
+                await self.client.cancel_order(signal.symbol, client_order_id)
+            except Exception as exc:
+                cancel_error = exc
+            try:
+                entry = await self.client.get_order_by_client_id(signal.symbol, client_order_id)
+            except Exception as lookup_error:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "PARTIAL_FILL_RECONCILIATION_FAILED",
+                    {"client_order_id": client_order_id,
+                     "cancel_error": str(cancel_error) if cancel_error else None,
+                     "lookup_error": str(lookup_error), "manual_review_required": True},
+                    signal.symbol,
+                )
+                raise RuntimeError("Could not reconcile partial entry; trading halted") from lookup_error
+            status = str(entry.get("status", "")).upper()
+            target_state = status_map.get(status)
+            if target_state is None:
+                self.store.set_state("trading_state", "HALTED")
+                raise RuntimeError(f"Unknown order status after cancel: {status}")
+            if status not in {"CANCELED", "EXPIRED", "FILLED"}:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "PARTIAL_FILL_CANCEL_UNCONFIRMED",
+                    {"client_order_id": client_order_id, "cancel_error": str(cancel_error) if cancel_error else None,
+                     "exchange_status": status, "manual_review_required": True},
+                    signal.symbol,
+                )
+                raise RuntimeError("Entry remainder is not confirmed canceled or filled; trading halted")
+            if target_state != lifecycle.state:
+                lifecycle.transition(target_state)
+            executed_qty = Decimal(str(entry.get("executedQty", "0")))
+
+        avg_price = Decimal(str(entry.get("avgPrice", "0") or "0"))
+        if avg_price <= 0 and executed_qty > 0:
+            cum_quote = Decimal(str(entry.get("cumQuote", "0") or "0"))
+            if cum_quote > 0:
+                avg_price = cum_quote / executed_qty
+        self._save_entry_order(signal, client_order_id, decision, lifecycle, entry)
+        if executed_qty <= 0:
+            if lifecycle.state not in {OrderState.CANCELED, OrderState.REJECTED}:
+                self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "ENTRY_NOT_FILLED",
+                {"client_order_id": client_order_id, "status": lifecycle.state.value},
+                signal.symbol,
+            )
+            return {"status": lifecycle.state.value, "executed_qty": "0"}
+        if avg_price <= 0:
+            self.store.set_state("trading_state", "HALTED")
+            raise RuntimeError("Executed order has no valid average fill price; manual reconciliation required")
+
+        stop_distance = abs(signal.reference_price - signal.stop_price)
+        target_distance = abs(signal.take_profit_price - signal.reference_price)
+        if stop_distance <= 0 or target_distance <= 0:
+            self.store.set_state("trading_state", "HALTED")
+            raise RuntimeError("Signal has invalid protection distances")
+        if signal.side is Side.LONG:
+            stop_price = avg_price - stop_distance
+            take_price = avg_price + target_distance
+        else:
+            stop_price = avg_price + stop_distance
+            take_price = avg_price - target_distance
+
+        filters = parse_symbol_filters(await self.client.exchange_info(), signal.symbol)
+        if signal.side is Side.LONG:
+            stop_price = round_to_tick(stop_price, filters.tick_size, round_up=False)
+            take_price = round_to_tick(take_price, filters.tick_size, round_up=True)
+        else:
+            stop_price = round_to_tick(stop_price, filters.tick_size, round_up=True)
+            take_price = round_to_tick(take_price, filters.tick_size, round_up=False)
+        if stop_price <= 0 or take_price <= 0:
+            self.store.set_state("trading_state", "HALTED")
+            raise RuntimeError("Rebased protective price is not positive")
+        if (signal.side is Side.LONG and not (stop_price < avg_price < take_price)) or (
+            signal.side is Side.SHORT and not (take_price < avg_price < stop_price)
+        ):
+            self.store.set_state("trading_state", "HALTED")
+            raise RuntimeError("Rounded protective prices are not on the correct side of the fill")
+
+        exit_side = signal.side.exit_order_side
+        stop_client_id = f"apxs_{signal.signal_id[:20]}"
+        take_client_id = f"apxt_{signal.signal_id[:20]}"
+        stop: dict[str, Any] | None = None
+        take: dict[str, Any] | None = None
+        try:
+            stop = await self._place_algo_or_resolve(
+                signal.symbol, exit_side, "STOP_MARKET", stop_price, stop_client_id
+            )
+            if str(stop.get("algoStatus", "NEW")).upper() != "NEW":
                 raise RuntimeError(f"Stop Algo order was not accepted: {stop}")
-            take = await self.client.place_close_position_algo(
-                signal.symbol, exit_side, "TAKE_PROFIT_MARKET", signal.take_profit_price, take_id
+            take = await self._place_algo_or_resolve(
+                signal.symbol, exit_side, "TAKE_PROFIT_MARKET", take_price, take_client_id
             )
             if str(take.get("algoStatus", "NEW")).upper() != "NEW":
                 raise RuntimeError(f"Take-profit Algo order was not accepted: {take}")
-        except Exception:
-            logger.exception("Protective order setup failed for %s; attempting emergency reduce-only close", signal.symbol)
-            if stop_created and stop and stop.get("algoId") is not None:
-                try:
-                    await self.client.cancel_algo_order(signal.symbol, stop["algoId"])
-                except Exception:
-                    logger.critical("Failed to cancel orphan Stop Algo order for %s", signal.symbol, exc_info=True)
-            # A position without confirmed protection must not be left unattended.
+        except Exception as protection_error:
+            logger.exception("Protection setup failed for %s; attempting cleanup and emergency close", signal.symbol)
+            cleanup_error: str | None = None
             try:
-                await self.client.place_market_order(
-                    signal.symbol, exit_side, executed_qty, f"apxc_{uuid.uuid4().hex[:20]}", reduce_only=True
+                await self._cancel_known_protection(
+                    signal.symbol, {stop_client_id, take_client_id}
+                )
+            except Exception as exc:
+                cleanup_error = str(exc)
+                logger.critical("Could not confirm removal of all protective orders for %s", signal.symbol, exc_info=True)
+
+            closed = False
+            try:
+                closed = await self._emergency_close_and_verify(
+                    signal.symbol, exit_side, executed_qty, f"apxc_{signal.signal_id[:20]}"
                 )
             except Exception:
                 logger.critical("Emergency close failed for %s: manual intervention required", signal.symbol, exc_info=True)
+            if closed:
+                self.store.close_position(signal.symbol, "protection_setup_failed_emergency_close")
+            self.store.set_state("trading_state", "HALTED")
             self.store.add_event(
                 "PROTECTION_FAILED",
-                {"entry": entry, "stop_created": stop_created, "manual_review_required": True},
+                {"client_order_id": client_order_id, "executed_qty": executed_qty,
+                 "stop_order": stop, "take_order": take, "error": str(protection_error),
+                 "protection_cleanup_error": cleanup_error,
+                 "emergency_close_verified": closed, "manual_review_required": not closed or cleanup_error is not None},
                 signal.symbol,
             )
             raise
+
+        self.store.upsert_order(
+            client_order_id=stop_client_id, symbol=signal.symbol, signal_id=signal.signal_id,
+            order_type="STOP_MARKET", side=exit_side, quantity=executed_qty,
+            executed_qty=Decimal("0"), average_price=Decimal("0"), status="NEW", payload=stop,
+        )
+        self.store.upsert_order(
+            client_order_id=take_client_id, symbol=signal.symbol, signal_id=signal.signal_id,
+            order_type="TAKE_PROFIT_MARKET", side=exit_side, quantity=executed_qty,
+            executed_qty=Decimal("0"), average_price=Decimal("0"), status="NEW", payload=take,
+        )
         result = {
-            "symbol": signal.symbol,
-            "signal_id": signal.signal_id,
-            "entry_order": entry,
-            "stop_order": stop,
-            "take_profit_order": take,
-            "executed_qty": str(executed_qty),
-            "average_price": str(avg_price),
+            "symbol": signal.symbol, "signal_id": signal.signal_id,
+            "entry_order": entry, "stop_order": stop, "take_profit_order": take,
+            "executed_qty": str(executed_qty), "average_price": str(avg_price),
+            "stop_price": str(stop_price), "take_profit_price": str(take_price),
             "risk_amount": str(decision.risk_amount),
         }
+        self.store.save_position(
+            symbol=signal.symbol, side=signal.side.value, quantity=executed_qty,
+            entry_price=avg_price, stop_price=stop_price, take_profit_price=take_price,
+            stop_client_id=stop_client_id, take_client_id=take_client_id,
+            stop_algo_id=stop.get("algoId"), take_algo_id=take.get("algoId"),
+            state="PROTECTED", payload=result,
+        )
         self.store.add_event("POSITION_PROTECTED", result, signal.symbol)
+
+        # RESULT order responses may not contain individual fills; persist actual account trades.
+        order_id = entry.get("orderId")
+        if order_id is None:
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "FILL_LEDGER_INCOMPLETE",
+                {"reason": "Filled entry response did not contain orderId",
+                 "position_is_protected": True, "manual_review_required": True},
+                signal.symbol,
+            )
+            raise RuntimeError("Position protected but fill ledger cannot be reconciled without orderId")
+        try:
+            fills = await self.client.user_trades_for_order(signal.symbol, int(order_id))
+            total_fill_qty = Decimal("0")
+            for fill in fills:
+                quantity = Decimal(str(fill.get("qty", "0")))
+                total_fill_qty += quantity
+                self.store.add_fill(
+                    trade_id=str(fill["id"]),
+                    client_order_id=client_order_id,
+                    symbol=signal.symbol,
+                    quantity=quantity,
+                    price=Decimal(str(fill.get("price", "0"))),
+                    commission=Decimal(str(fill.get("commission", "0"))),
+                    payload=fill,
+                )
+            if abs(total_fill_qty - executed_qty) > Decimal("0.00000001"):
+                raise RuntimeError(
+                    f"Fill ledger quantity {total_fill_qty} differs from order executed quantity {executed_qty}"
+                )
+        except Exception as exc:
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "FILL_LEDGER_INCOMPLETE",
+                {"order_id": order_id, "error": str(exc),
+                 "position_is_protected": True, "manual_review_required": True},
+                signal.symbol,
+            )
+            raise
         return result
+
+    async def reconcile(self) -> bool:
+        """Fail closed if exchange positions and locally protected positions disagree."""
+        broker_rows = await self.client.positions()
+        broker_positions = [
+            row for row in broker_rows if Decimal(str(row.get("positionAmt", "0"))) != Decimal("0")
+        ]
+        local_positions = self.store.open_positions()
+        report = reconcile_positions(local_positions, broker_positions)
+
+        for symbol in report.local_only:
+            local = self.store.get_position(symbol)
+            if local:
+                try:
+                    await self._cancel_known_protection(
+                        symbol, {local["stop_client_id"], local["take_client_id"]}
+                    )
+                except Exception as exc:
+                    self.store.set_state("trading_state", "HALTED")
+                    self.store.add_event(
+                        "ORPHAN_PROTECTION_CLEANUP_FAILED",
+                        {"error": str(exc), "manual_review_required": True},
+                        symbol,
+                    )
+                    return False
+            self.store.close_position(symbol, "position_absent_on_exchange_during_reconciliation")
+            self.store.add_event("POSITION_CLOSED_RECONCILED", {}, symbol)
+
+        if report.broker_only or report.mismatched:
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "POSITION_RECONCILIATION_MISMATCH",
+                {"broker_only": report.broker_only, "mismatched": report.mismatched,
+                 "manual_review_required": True},
+            )
+            return False
+
+        checks: list[bool] = []
+        for symbol in sorted({str(row["symbol"]) for row in broker_positions}):
+            local = self.store.get_position(symbol)
+            if local is None:
+                checks.append(False)
+                continue
+            algo_orders = await self.client.open_algo_orders(symbol)
+            active_ids = {
+                str(item.get("clientAlgoId"))
+                for item in algo_orders
+                if str(item.get("algoStatus", "")).upper() == "NEW"
+            }
+            protected = local["stop_client_id"] in active_ids and local["take_client_id"] in active_ids
+            checks.append(protected)
+            if not protected:
+                self.store.set_position_state(symbol, "UNPROTECTED")
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "PROTECTIVE_ORDER_MISSING",
+                    {"stop_client_id": local["stop_client_id"], "take_client_id": local["take_client_id"],
+                     "active_algo_client_ids": sorted(active_ids), "manual_review_required": True},
+                    symbol,
+                )
+        ok = not report.broker_only and not report.mismatched and all(checks)
+        if ok:
+            self.store.add_event(
+                "RECONCILIATION_OK",
+                {"broker_positions": len(broker_positions),
+                 "local_positions_before_reconcile": len(local_positions)},
+            )
+        return ok

@@ -1,60 +1,66 @@
 # ApexTrader
 
-ApexTrader is a Python starter implementation for a Binance USDⓈ-M Futures **Demo-only** trading bot. It watches BTCUSDT, ETHUSDT and SOLUSDT, calculates a hybrid 1h-trend / 15m-breakout strategy, applies deterministic risk checks, records events, and exposes a read-only web dashboard plus an allow-listed Telegram controller.
+ApexTrader is a Python USDⓈ-M Futures **Demo-only** trading and research application. It watches BTCUSDT, ETHUSDT and SOLUSDT, keeps the existing 1h-trend / 15m-breakout Hybrid strategy, applies layered risk gates, persists an order/position ledger, and exposes a read-only dashboard plus an allow-listed Telegram controller.
 
-> Safety: order execution is disabled by default. This project deliberately rejects non-Demo Binance REST/WebSocket endpoints. Do not treat backtest or Demo results as evidence of future profitability. Futures trading is high risk.
+> **Safety:** order execution is disabled by default. REST and WebSocket hosts are pinned to Binance Futures Demo; production hosts are rejected. No Live trading adapter or withdrawal functionality is included. Backtest and Demo results are not evidence of future profitability.
 
-## v0.1.0 implementation
+## v0.2 Quant & Risk integration
 
-- Binance Futures Demo REST adapter with HMAC SHA-256 signed requests.
-- Demo market WebSocket stream helper with reconnect/backoff.
-- Kline, mark-price, account, position, order and exchange-filter adapters.
-- Hybrid strategy: 1h EMA50/EMA200 trend filter; 15m Donchian-20 breakout; RSI14 and volume-SMA20 confirmation; ATR14 stop distance; 2R target.
-- Risk gate: 0.25% risk/trade, conservative reserved risk per open position, daily/weekly realized PnL + unrealized PnL checks, drawdown, initial-margin balance, position count, spread, symbol/portfolio notional caps and exchange lot filters.
-- Demo market entry + conditional Algo Service stop/target adapter; no blind retries after uncertain order outcomes; protective-order failure triggers a reduce-only emergency-close attempt and critical log.
-- SQLite event/state store, FastAPI read-only dashboard, allow-listed Telegram commands.
-- Pytest unit tests.
+- **Execution lifecycle:** durable order states, explicit UNKNOWN outcomes, client-order-ID lookup after timeouts, cancellation and reconciliation of partial market fills, and no blind resubmission.
+- **Ambiguous Binance responses:** network timeouts, HTTP 408, Futures error codes -1006/-1007 and the documented HTTP 503 "Unknown error" variant are treated as UNKNOWN. The bot queries the client order ID or client Algo ID; it never sends a duplicate order. A definite 503 "Service Unavailable" is not confused with an unknown result.
+- **Position protection:** stop and take-profit levels are recalculated from the actual average fill and rounded to exchange tick size. If protection placement fails or is ambiguous, the bot looks up the Algo client IDs, attempts cleanup, tries a reduce-only emergency close and verifies the exchange position before recording the outcome.
+- **Recovery and audit:** SQLite stores orders, fills, protected positions, client IDs and exchange Algo IDs. Actual fills are fetched from the account trade list after the entry has been protected. Periodic reconciliation compares local positions with Binance Demo and verifies both protection orders. Untracked or mismatched positions and missing protection fail closed.
+- **Perpetual risk:** parses Binance maintenance-margin/leverage brackets, checks the bracket's maximum leverage, estimates isolated liquidation price, checks the stop-to-liquidation buffer and monitors isolated/cross maintenance-margin health.
+- **Income ledger:** paginates Binance income history rather than silently using only the first 1,000 rows. It refuses to use a partial ledger when the pagination safety limit is reached.
+- **Research:** deterministic OHLC backtesting with next-bar entries, fee and slippage assumptions, funding cashflows, maintenance-margin liquidation estimates and standard performance metrics; chronological walk-forward folds keep each test window later than its training window.
+- **Existing strategy preserved:** 1h EMA50/EMA200 trend filter; 15m Donchian-20 breakout; RSI14 and volume-SMA20 confirmation; ATR14 stop; 2R target. No strategy threshold was changed as part of the infrastructure integration.
 
-## Important v1 limitations
+The research backtester is a single-position simulation and resolves same-candle stop/target ambiguity conservatively (stop first). Its liquidation estimate is an approximation based on maintenance brackets; it does not reproduce all exchange liquidation, fee, funding, insurance-fund or account-level behavior. Use the account-specific bracket response and Demo integration tests before relying on the estimate.
 
-This is an MVP foundation, not a production-ready unattended trading system. Before enabling Demo orders, complete and validate: (1) realized/unrealized PnL and funding-fee ledger for daily/weekly risk locks; (2) robust fill reconciliation and partial-fill handling; (3) continuous position / protective Algo order verification; (4) rate-limit/backoff handling; (5) authenticated dashboard controls and operational audit; (6) extensive Binance Demo integration and soak tests. The bot currently records signals and keeps trading disabled by default. Daily/weekly PnL queries are included, but production-grade accounting, pagination and reconciliation still require integration testing. The Dashboard is read-only. Do not expose it publicly without authentication and TLS.
+## Current validation boundary
+
+Automated tests use local fixtures and mocked HTTP responses. They do **not** submit orders to Binance Demo. Before enabling even Demo execution, complete a supervised Demo integration and soak-test cycle covering partial fills, Algo protection behavior, restart recovery, funding history, rate limits, websocket interruption and emergency-close behavior. Keep `TRADING_ENABLED=false` and `DEMO_ORDER_ACKNOWLEDGED=false` until those gates are passed.
+
+The dashboard remains read-only and has no authentication layer. Do not expose it publicly; keep it bound to localhost or place it behind an authenticated VPN/reverse proxy with TLS. Telegram supports `/status`, `/pause`, `/resume` and `/kill`; `/kill` blocks new entries and does not automatically flatten an existing position.
 
 ## Requirements and macOS quick start
 
-Requires Python 3.11+ and a Binance Demo API key only if you intentionally enable Demo order execution.
+Requires Python 3.11+. A Binance Demo API key is only required when intentionally enabling Demo order execution.
 
-Install:
-
-    python3 -m venv .venv
-    source .venv/bin/activate
-    python -m pip install --upgrade pip
-    pip install -e '.[dev]'
-    cp .env.example .env
-    pytest -q
-    uvicorn app.main:app --reload
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+pip install -e '.[dev]'
+cp .env.example .env
+pytest -q
+uvicorn app.main:app --reload
+```
 
 Open http://127.0.0.1:8000. API status: http://127.0.0.1:8000/api/status. API docs: http://127.0.0.1:8000/api/docs.
 
-With default configuration, the app scans market data and records signals but does not submit orders. API credentials are not required for public market-data scanning. Telegram is optional.
+With default configuration, the app scans public market data and records signals but does not submit orders. API credentials are not required for public market-data scanning. Telegram is optional.
 
 ## Demo order gate
 
-Only consider enabling this after reviewing the code and completing the integration checklist above. Use a Demo API key, never a Live key.
+Only consider enabling this after reviewing the code and completing the integration checklist above. Use a Binance Demo API key, never a Live key.
 
-Set these values in .env:
+Set these values in `.env`:
 
-    TRADING_ENABLED=true
-    DEMO_ORDER_ACKNOWLEDGED=true
-    BINANCE_API_KEY=your_demo_key
-    BINANCE_API_SECRET=your_demo_secret
+```dotenv
+TRADING_ENABLED=true
+DEMO_ORDER_ACKNOWLEDGED=true
+BINANCE_API_KEY=your_demo_key
+BINANCE_API_SECRET=your_demo_secret
+```
 
-The settings validator requires both explicit flags and credentials. The REST and WebSocket endpoints are hard-pinned to demo-fapi.binance.com and demo-fstream.binance.com; attempts to configure production hosts are rejected. This is a code-level safety guard, not a substitute for verifying the account and API key in the Binance Demo portal.
+The settings validator requires both explicit flags and credentials. REST and WebSocket endpoints are hard-pinned to `https://demo-fapi.binance.com` and `wss://demo-fstream.binance.com`; attempts to configure production hosts are rejected. This is a code-level safety guard, not a substitute for verifying the account and API key in the Binance Demo portal.
 
 API key permissions: read and USDⓈ-M Futures trade only as required; disable withdrawals and use IP restrictions.
 
 ## Telegram
 
-Set TELEGRAM_BOT_TOKEN and a comma-separated TELEGRAM_ALLOWED_USER_IDS. Supported commands: /status, /pause, /resume, /kill. /kill blocks new entries; it does not cancel protective orders or automatically flatten positions. Telegram is optional.
+Set `TELEGRAM_BOT_TOKEN` and a comma-separated `TELEGRAM_ALLOWED_USER_IDS`. Supported commands: `/status`, `/pause`, `/resume`, `/kill`. Telegram is optional.
 
 ## Strategy defaults
 
@@ -65,20 +71,27 @@ Set TELEGRAM_BOT_TOKEN and a comma-separated TELEGRAM_ALLOWED_USER_IDS. Supporte
 - Target: 2R.
 - Uses completed candles only.
 
-These are research defaults, not a recommendation or a proven profitable system. Backtest with fees, funding, slippage and out-of-sample data before Demo evaluation.
+These are research defaults, not a recommendation or a proven profitable system. Validate with fees, funding, slippage and out-of-sample data before Demo evaluation.
 
 ## Docker
 
-    cp .env.example .env
-    # Review .env; leave order execution disabled.
-    docker compose up --build -d
+```bash
+cp .env.example .env
+# Review .env; leave order execution disabled.
+docker compose up --build -d
+```
 
-The dashboard binds to 127.0.0.1:8000 in Compose. Put it behind an authenticated reverse proxy/VPN before remote access.
+Compose binds the dashboard to `127.0.0.1:8000`. Do not publish it directly to the public internet.
 
 ## Exchange API notes
 
 - USDⓈ-M Futures Demo REST: https://demo-fapi.binance.com
 - USDⓈ-M Futures Demo market streams: wss://demo-fstream.binance.com
-- Conditional protection orders are routed through the USDⓈ-M Algo Order API, POST /fapi/v1/algoOrder. Verify request parameters and behavior against current Binance docs and Demo before enabling any execution.
+- Conditional protection orders: `POST /fapi/v1/algoOrder`
+- Current conditional orders: `GET /fapi/v1/openAlgoOrders`
+- Query a conditional order: `GET /fapi/v1/algoOrder`
+- Symbol maintenance brackets: `GET /fapi/v1/leverageBracket`
+- Account trade fills: `GET /fapi/v1/userTrades`
+- Account income history: `GET /fapi/v1/income`
 
 Official references: [USDⓈ-M Futures API](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/Introduction), [Binance Demo Trading](https://demo.binance.com/), [Futures WebSocket Market Streams](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams).

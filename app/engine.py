@@ -10,7 +10,13 @@ from decimal import Decimal
 from app.binance import BinanceFuturesClient
 from app.config import Settings
 from app.execution import ExecutionService
-from app.models import Candle, TradingSignal
+from app.models import Candle, Side, TradingSignal
+from app.perpetual_risk import (
+    MaintenanceSchedule,
+    PerpetualRiskEngine,
+    cross_margin_health,
+    evaluate_isolated_position,
+)
 from app.risk import RiskLimits, RiskManager, parse_symbol_filters, round_to_tick
 from app.storage import Store
 from app.strategy import HybridStrategy
@@ -100,11 +106,23 @@ class TradingEngine:
         equity = Decimal(str(account.get("totalMarginBalance", "0")))
         available = Decimal(str(account.get("availableBalance", "0")))
         active = [p for p in positions if Decimal(str(p.get("positionAmt", "0"))) != 0]
-        current_notional = sum((abs(Decimal(str(p.get("notional", "0")))) for p in active), Decimal("0"))
+        local_active = self.store.open_positions()
+        if len(local_active) != len(active):
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "RISK_REJECTED",
+                {"reason": "Local position ledger does not match exchange positions"},
+                signal.symbol,
+            )
+            return
+
+        current_notional = sum(
+            (abs(Decimal(str(p.get("notional", "0")))) for p in active), Decimal("0")
+        )
         same_symbol = any(p.get("symbol") == signal.symbol for p in active)
         filters = parse_symbol_filters(info, signal.symbol)
-        # Reserve a full per-trade risk budget for every open position until a proper stop-risk ledger exists.
-        current_total_risk = equity * Decimal(str(self.settings.risk_per_trade)) * len(active)
+        current_total_risk = self.store.total_open_stop_risk()
+
         now = datetime.now(timezone.utc)
         day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
         week_start = day_start - timedelta(days=now.weekday())
@@ -122,15 +140,73 @@ class TradingEngine:
             Decimal("0"),
         )
         unrealized = sum(
-            (Decimal(str(position.get("unRealizedProfit", "0"))) for position in active), Decimal("0")
+            (Decimal(str(position.get("unRealizedProfit", "0"))) for position in active),
+            Decimal("0"),
         )
         daily_pnl += unrealized
         weekly_pnl += unrealized
         previous_hwm = Decimal(self.store.get_state("high_water_equity", str(equity)))
         high_water = max(previous_hwm, equity)
         self.store.set_state("high_water_equity", str(high_water))
-        # Round trigger prices to the exchange tick size in the conservative direction.
-        if signal.side.value == "LONG":
+
+        symbols_to_check = sorted({signal.symbol, *(str(p["symbol"]) for p in active)})
+        bracket_payloads = await asyncio.gather(
+            *(self.client.leverage_brackets(symbol) for symbol in symbols_to_check)
+        )
+        schedules = {
+            symbol: MaintenanceSchedule.from_binance(payload, symbol)
+            for symbol, payload in zip(symbols_to_check, bracket_payloads, strict=True)
+        }
+        cross_positions: list[tuple[Decimal, MaintenanceSchedule]] = []
+        for position in active:
+            symbol = str(position["symbol"])
+            amount = Decimal(str(position.get("positionAmt", "0")))
+            mark = Decimal(str(position.get("markPrice", "0")))
+            entry = Decimal(str(position.get("entryPrice", "0")))
+            notional = abs(amount * mark)
+            if str(position.get("marginType", "")).lower() == "isolated":
+                isolated_wallet = Decimal(str(position.get("isolatedWallet") or position.get("isolatedMargin") or "0"))
+                if isolated_wallet <= 0 or mark <= 0 or entry <= 0:
+                    self.store.set_state("trading_state", "HALTED")
+                    self.store.add_event(
+                        "MARGIN_DATA_MISSING",
+                        {"reason": "Cannot evaluate existing isolated position", "position": position},
+                        symbol,
+                    )
+                    return
+                position_side = Side.LONG if amount > 0 else Side.SHORT
+                position_risk = evaluate_isolated_position(
+                    symbol=symbol, side=position_side, quantity=abs(amount),
+                    entry_price=entry, mark_price=mark, isolated_wallet=isolated_wallet,
+                    schedule=schedules[symbol],
+                )
+                if position_risk.margin_ratio >= Decimal("0.80") or position_risk.liquidation_distance_pct <= Decimal("0.03"):
+                    self.store.set_state("trading_state", "RISK_LOCKED")
+                    self.store.add_event(
+                        "PERPETUAL_MARGIN_WARNING",
+                        {"margin_ratio": position_risk.margin_ratio,
+                         "estimated_liquidation_price": position_risk.estimated_liquidation_price,
+                         "liquidation_distance_pct": position_risk.liquidation_distance_pct},
+                        symbol,
+                    )
+                    return
+            else:
+                cross_positions.append((notional, schedules[symbol]))
+
+        if cross_positions:
+            maintenance, margin_ratio = cross_margin_health(
+                margin_balance=equity, positions=cross_positions
+            )
+            if margin_ratio >= Decimal("0.75"):
+                self.store.set_state("trading_state", "RISK_LOCKED")
+                self.store.add_event(
+                    "CROSS_MARGIN_WARNING",
+                    {"maintenance_margin": maintenance, "margin_ratio": margin_ratio},
+                    signal.symbol,
+                )
+                return
+
+        if signal.side is Side.LONG:
             signal = replace(
                 signal,
                 stop_price=round_to_tick(signal.stop_price, filters.tick_size, round_up=False),
@@ -163,9 +239,38 @@ class TradingEngine:
             if "loss limit" in decision.reason.lower() or "drawdown" in decision.reason.lower():
                 self.store.set_state("trading_state", "RISK_LOCKED")
             return
+
+        margin_decision = PerpetualRiskEngine(schedules[signal.symbol]).validate_new_position(
+            side=signal.side,
+            quantity=decision.quantity,
+            entry_price=signal.reference_price,
+            stop_price=signal.stop_price,
+            leverage=self.settings.leverage,
+        )
+        if not margin_decision.approved:
+            self.store.add_event(
+                "RISK_REJECTED",
+                {"reason": margin_decision.reason, "perpetual_risk": margin_decision.risk},
+                signal.symbol,
+            )
+            return
+        self.store.add_event(
+            "PERPETUAL_RISK_APPROVED",
+            {"estimated_liquidation_price": margin_decision.risk.estimated_liquidation_price,
+             "liquidation_distance_pct": margin_decision.risk.liquidation_distance_pct,
+             "maintenance_margin": margin_decision.risk.maintenance_margin},
+            signal.symbol,
+        )
         await self.execution.execute(signal, decision)
 
     async def run_forever(self) -> None:
         while True:
+            if self.settings.orders_allowed:
+                try:
+                    await self.execution.reconcile()
+                except Exception:
+                    logger.exception("Exchange reconciliation failed; locking new entries")
+                    self.store.set_state("trading_state", "HALTED")
+                    self.store.add_event("RECONCILIATION_ERROR", {"manual_review_required": True})
             await self.scan_once()
             await asyncio.sleep(self.settings.poll_seconds)
