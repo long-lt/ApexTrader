@@ -7,5 +7,8 @@ services:
     ports:
       - "127.0.0.1:8000:8000"
     volumes:
-      - ./data:/app/data
+      - apextrader_data:/app/data
     # Do not publish the dashboard directly to the public internet.
+
+volumes:
+  apextrader_data:
