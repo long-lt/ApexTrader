@@ -18,6 +18,8 @@ class FakeClient:
         self.close_calls = 0
 
     async def get_order_by_client_id(self, symbol, client_id):
+        if client_id.startswith("apxr_"):
+            raise BinanceAPIError("Binance HTTP 400: {'code': -2013, 'msg': 'Order does not exist'}")
         return dict(self.order)
 
     async def positions(self, symbol=None):
