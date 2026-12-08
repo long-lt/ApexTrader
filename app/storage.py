@@ -82,6 +82,12 @@ class Store:
                     payload TEXT NOT NULL,
                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
                 );
+                CREATE TABLE IF NOT EXISTS market_snapshots (
+                    symbol TEXT PRIMARY KEY,
+                    observed_at_ms INTEGER NOT NULL,
+                    payload TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
                 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);
                 CREATE INDEX IF NOT EXISTS idx_orders_symbol_status ON orders(symbol, status);
                 CREATE INDEX IF NOT EXISTS idx_positions_state ON positions(state);
@@ -248,6 +254,29 @@ class Store:
             ),
             Decimal("0"),
         )
+
+    def save_derivatives_snapshot(self, snapshot: dict[str, Any]) -> None:
+        symbol = str(snapshot["symbol"])
+        observed_at_ms = int(snapshot["observed_at_ms"])
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO market_snapshots(symbol, observed_at_ms, payload, updated_at)
+                VALUES (?, ?, ?, datetime('now'))
+                ON CONFLICT(symbol) DO UPDATE SET
+                    observed_at_ms=excluded.observed_at_ms,
+                    payload=excluded.payload,
+                    updated_at=datetime('now')
+                """,
+                (symbol, observed_at_ms, json.dumps(snapshot, default=str)),
+            )
+
+    def latest_derivatives_snapshots(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload FROM market_snapshots ORDER BY symbol"
+            ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
 
     def set_state(self, key: str, value: str) -> None:
         with self._connect() as conn:

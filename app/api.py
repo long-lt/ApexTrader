@@ -26,6 +26,10 @@ def create_api(settings: Settings, store: Store) -> FastAPI:
             "tracked_stop_risk": str(store.total_open_stop_risk()),
         }
 
+    @router.get("/derivatives")
+    async def derivatives() -> list[dict]:
+        return store.latest_derivatives_snapshots()
+
     @router.get("/events")
     async def events(limit: int = 100) -> list[dict]:
         return store.recent_events(max(1, min(limit, 500)))

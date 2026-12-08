@@ -11,6 +11,7 @@ from app.binance import BinanceFuturesClient
 from app.config import Settings
 from app.execution import ExecutionService
 from app.models import Candle, Side, TradingSignal
+from app.market.derivatives import build_derivatives_snapshot
 from app.perpetual_risk import (
     MaintenanceSchedule,
     PerpetualRiskEngine,
@@ -58,12 +59,21 @@ class TradingEngine:
             return results
         for symbol in self.settings.symbol_list:
             try:
-                h1_raw, m15_raw, mark, book = await asyncio.gather(
+                h1_raw, m15_raw, derivatives_raw, book = await asyncio.gather(
                     self.client.klines(symbol, "1h", 260),
                     self.client.klines(symbol, "15m", 120),
-                    self.client.mark_price(symbol),
+                    self.client.derivatives_market_data(symbol),
                     self.client.book_ticker(symbol),
                 )
+                snapshot = build_derivatives_snapshot(
+                    symbol,
+                    derivatives_raw["premium_index"],
+                    derivatives_raw["open_interest"],
+                    derivatives_raw["open_interest_history"],
+                    observed_at_ms=int(time.time() * 1000),
+                )
+                self.store.save_derivatives_snapshot(snapshot)
+                mark = Decimal(snapshot["mark_price"])
                 bid = Decimal(str(book.get("bidPrice", "0")))
                 ask = Decimal(str(book.get("askPrice", "0")))
                 if bid <= 0 or ask <= bid:

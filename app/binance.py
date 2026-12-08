@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import time
@@ -174,6 +175,73 @@ class BinanceFuturesClient:
             if end_time_ms is not None and cursor > end_time_ms:
                 return collected
         raise BinanceAPIError("Income history exceeded pagination safety limit; refusing partial ledger")
+
+    async def open_interest(self, symbol: str) -> dict[str, Any]:
+        return await self.request("GET", "/fapi/v1/openInterest", {"symbol": symbol})
+
+    async def open_interest_history(
+        self, symbol: str, *, period: str = "15m", limit: int = 96
+    ) -> list[dict[str, Any]]:
+        if period not in {"5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d"}:
+            raise ValueError("Unsupported open-interest history period")
+        if not 1 <= limit <= 500:
+            raise ValueError("Open-interest history limit must be between 1 and 500")
+        return await self.request(
+            "GET", "/futures/data/openInterestHist",
+            {"symbol": symbol, "period": period, "limit": limit},
+        )
+
+    async def derivatives_market_data(self, symbol: str) -> dict[str, Any]:
+        """Fetch current mark/funding/open-interest plus a short OI history for analytics."""
+        premium, interest = await asyncio.gather(
+            self.request("GET", "/fapi/v1/premiumIndex", {"symbol": symbol}),
+            self.open_interest(symbol),
+        )
+        try:
+            interest_history = await self.open_interest_history(symbol, period="15m", limit=96)
+        except BinanceAPIError:
+            # Current mark, funding and OI are still useful; expose missing history explicitly.
+            interest_history = []
+        return {
+            "premium_index": premium,
+            "open_interest": interest,
+            "open_interest_history": interest_history,
+        }
+
+    async def funding_history(
+        self,
+        symbol: str,
+        start_time_ms: int,
+        end_time_ms: int | None = None,
+        *,
+        max_pages: int = 100,
+    ) -> list[dict[str, Any]]:
+        """Fetch historical funding rates in ascending order without silently truncating."""
+        cursor = start_time_ms
+        collected: list[dict[str, Any]] = []
+        seen: set[tuple[Any, ...]] = set()
+        for _ in range(max_pages):
+            rows = await self.request(
+                "GET", "/fapi/v1/fundingRate",
+                {"symbol": symbol, "startTime": cursor, "endTime": end_time_ms, "limit": 1000},
+            )
+            if not isinstance(rows, list):
+                raise BinanceAPIError("Binance funding history response was not a list")
+            for row in rows:
+                identity = (row.get("symbol"), row.get("fundingTime"), row.get("fundingRate"))
+                if identity not in seen:
+                    seen.add(identity)
+                    collected.append(row)
+            if len(rows) < 1000:
+                return sorted(collected, key=lambda row: int(row["fundingTime"]))
+            latest_time = max(int(row.get("fundingTime", cursor)) for row in rows)
+            next_cursor = latest_time + 1
+            if next_cursor <= cursor:
+                raise BinanceAPIError("Funding history pagination did not advance; history is incomplete")
+            cursor = next_cursor
+            if end_time_ms is not None and cursor > end_time_ms:
+                return sorted(collected, key=lambda row: int(row["fundingTime"]))
+        raise BinanceAPIError("Funding history exceeded pagination safety limit; refusing partial history")
 
     async def prepare_symbol(self, symbol: str, leverage: int) -> None:
         """Enforce one-way mode and isolated margin before opening a Demo position."""

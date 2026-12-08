@@ -12,6 +12,7 @@ ApexTrader is a Python USDⓈ-M Futures **Demo-only** trading and research appli
 - **Recovery and audit:** SQLite stores orders, fills, protected positions, client IDs and exchange Algo IDs. Actual fills are fetched from the account trade list after the entry has been protected. Periodic reconciliation compares local positions with Binance Demo and verifies both protection orders. Untracked or mismatched positions and missing protection fail closed.
 - **Perpetual risk:** parses Binance maintenance-margin/leverage brackets, checks the bracket's maximum leverage, estimates isolated liquidation price, checks the stop-to-liquidation buffer and monitors isolated/cross maintenance-margin health.
 - **Income ledger:** paginates Binance income history rather than silently using only the first 1,000 rows. It refuses to use a partial ledger when the pagination safety limit is reached.
+- **Crypto derivatives intelligence:** fetches current mark/index basis, funding rate, next funding time, current open interest and recent 15-minute OI history. Funding history can be paginated into the backtest data pipeline; the dashboard shows the latest snapshots. These are research metrics only and do not change strategy signals or risk thresholds.
 - **Research:** deterministic OHLC backtesting with next-bar entries, fee and slippage assumptions, funding cashflows, maintenance-margin liquidation estimates and standard performance metrics; chronological walk-forward folds keep each test window later than its training window.
 - **Existing strategy preserved:** 1h EMA50/EMA200 trend filter; 15m Donchian-20 breakout; RSI14 and volume-SMA20 confirmation; ATR14 stop; 2R target. No strategy threshold was changed as part of the infrastructure integration.
 
@@ -93,5 +94,9 @@ Compose binds the dashboard to `127.0.0.1:8000`. Do not publish it directly to t
 - Symbol maintenance brackets: `GET /fapi/v1/leverageBracket`
 - Account trade fills: `GET /fapi/v1/userTrades`
 - Account income history: `GET /fapi/v1/income`
+- Mark/index/funding snapshot: `GET /fapi/v1/premiumIndex`
+- Current open interest: `GET /fapi/v1/openInterest`
+- Open-interest history: `GET /futures/data/openInterestHist` (latest month)
+- Funding-rate history: `GET /fapi/v1/fundingRate`
 
 Official references: [USDⓈ-M Futures API](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/Introduction), [Binance Demo Trading](https://demo.binance.com/), [Futures WebSocket Market Streams](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/websocket-market-streams).
