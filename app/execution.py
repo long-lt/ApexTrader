@@ -99,7 +99,8 @@ class ExecutionService:
                 raise RuntimeError(f"Cannot cancel protection {client_id}: missing algoId")
             try:
                 await self.client.cancel_algo_order(symbol, algo_id)
-            except OrderOutcomeUnknown:
+            except Exception:
+                # The authoritative follow-up query decides whether the order is terminal.
                 pass
             current = await self.client.get_algo_order(algo_id=algo_id)
             final_status = str(current.get("algoStatus", "")).upper()
@@ -547,6 +548,23 @@ class ExecutionService:
 
         for symbol in report.local_only:
             local = self.store.get_position(symbol)
+            try:
+                symbol_rows = await self.client.positions(symbol)
+                if (
+                    len(symbol_rows) != 1
+                    or symbol_rows[0].get("symbol") != symbol
+                    or "positionAmt" not in symbol_rows[0]
+                    or Decimal(str(symbol_rows[0]["positionAmt"])) != 0
+                ):
+                    raise RuntimeError(f"Cannot confirm exchange position is flat for {symbol}")
+            except Exception as exc:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "LOCAL_POSITION_CLOSE_UNVERIFIED",
+                    {"error": str(exc), "manual_review_required": True},
+                    symbol,
+                )
+                return False
             if local:
                 try:
                     await self._cancel_known_protection(
@@ -562,6 +580,29 @@ class ExecutionService:
                     return False
             self.store.close_position(symbol, "position_absent_on_exchange_during_reconciliation")
             self.store.add_event("POSITION_CLOSED_RECONCILED", {}, symbol)
+
+        # A position may have closed on the exchange while one of its
+        # closePosition Algo orders remains open. Sweep bot-owned protective
+        # orders on flat symbols before allowing any new entry.
+        open_symbols = {str(row["symbol"]) for row in broker_positions}
+        for symbol in sorted(self.store.tracked_symbols() - open_symbols):
+            try:
+                algo_orders = await self.client.open_algo_orders(symbol)
+                orphan_ids = {
+                    str(row.get("clientAlgoId"))
+                    for row in algo_orders
+                    if str(row.get("algoStatus", "")).upper() == "NEW"
+                    and str(row.get("clientAlgoId", "")).startswith(("apxs_", "apxt_"))
+                }
+                await self._cancel_known_protection(symbol, orphan_ids)
+            except Exception as exc:
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "ORPHAN_PROTECTION_CLEANUP_FAILED",
+                    {"error": str(exc), "manual_review_required": True},
+                    symbol,
+                )
+                return False
 
         if report.broker_only or report.mismatched:
             self.store.set_state("trading_state", "HALTED")
