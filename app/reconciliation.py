@@ -27,11 +27,15 @@ def reconcile_positions(
 ) -> ReconciliationReport:
     """Compare one-way local position records with non-zero exchange positions."""
     local = {str(row["symbol"]): row for row in local_positions}
-    broker = {
-        str(row["symbol"]): row
-        for row in broker_positions
-        if Decimal(str(row.get("positionAmt", "0"))) != ZERO
-    }
+    broker: dict[str, dict[str, Any]] = {}
+    for row in broker_positions:
+        if "positionAmt" not in row:
+            raise ValueError(
+                f"Broker position row for {row.get('symbol', 'unknown')} omitted positionAmt"
+            )
+        amount = Decimal(str(row["positionAmt"]))
+        if amount != ZERO:
+            broker[str(row["symbol"])] = row
     broker_only = sorted(set(broker) - set(local))
     local_only = sorted(set(local) - set(broker))
     mismatched: list[str] = []
