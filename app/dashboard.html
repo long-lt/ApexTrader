@@ -42,6 +42,16 @@
 const fmt=(v,d=4)=>v===null||v===undefined?'—':Number(v).toLocaleString(undefined,{maximumFractionDigits:d});
 const utc=(v)=>!v?'—':new Date(Number(v)).toLocaleString('en-GB',{timeZone:'UTC',hour12:false})+' UTC';
 function cell(row,value,cls=''){const td=document.createElement('td');td.textContent=String(value);if(cls)td.className=cls;row.append(td);}
+let lastSuccessfulDashboardRefresh = null;
+function markDashboardStale(error){
+  const el=document.querySelector('#derivatives-updated');
+  const last=lastSuccessfulDashboardRefresh
+    ? new Date(lastSuccessfulDashboardRefresh).toLocaleString('en-GB',{hour12:false})
+    : 'none yet';
+  el.textContent='STALE · Refresh failed. Last successful dashboard refresh: '+last;
+  el.classList.add('warn');
+  console.error('Dashboard refresh failed',error);
+}
 async function refresh(){
   const [s,e,m]=await Promise.all([
     fetch('/api/status').then(r=>{if(!r.ok)throw new Error('status unavailable');return r.json();}),
@@ -63,13 +73,18 @@ async function refresh(){
     cell(tr,utc(x.next_funding_time_ms));
     cell(tr,fmt(x.open_interest_notional_usdt,0)+' USDT');
     cell(tr,oi===null?'—':fmt(oi,2)+'%',oi===null?'':oi>=0?'positive':'negative');
+    mt.append(tr);
   }
   const latest=m.reduce((a,x)=>Math.max(a,Number(x.observed_at_ms||0)),0);
-  document.querySelector('#derivatives-updated').textContent=latest?'Updated '+utc(latest):'No market data';
+  lastSuccessfulDashboardRefresh=Date.now();
+  const updated=document.querySelector('#derivatives-updated');
+  updated.textContent=(latest?'Market snapshot '+utc(latest)+' · ':'No market snapshot · ')
+    +'Dashboard refreshed '+new Date(lastSuccessfulDashboardRefresh).toLocaleString('en-GB',{hour12:false});
+  updated.classList.remove('warn');
   const tbody=document.querySelector('#events');tbody.replaceChildren();
   if(!e.length){const tr=document.createElement('tr');cell(tr,'No events yet');tbody.append(tr);}
   for(const x of e){const tr=document.createElement('tr');cell(tr,x.created_at);cell(tr,x.event_type);cell(tr,x.symbol||'—');cell(tr,JSON.stringify(x.payload).slice(0,180));tbody.append(tr);}
 }
-refresh().catch(err=>console.error(err));setInterval(()=>refresh().catch(console.error),10000);
+refresh().catch(markDashboardStale);setInterval(()=>refresh().catch(markDashboardStale),10000);
 </script>
 </body></html>
