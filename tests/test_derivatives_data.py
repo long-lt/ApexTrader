@@ -49,6 +49,21 @@ def test_build_derivatives_snapshot_allows_missing_open_interest_but_rejects_sta
         build_derivatives_snapshot("BTCUSDT", stale, None, [], observed_at_ms=200000)
 
 
+def test_build_derivatives_snapshot_ignores_optional_open_interest_symbol_mismatch():
+    snapshot = build_derivatives_snapshot(
+        "BTCUSDT",
+        {
+            "symbol": "BTCUSDT", "markPrice": "100", "indexPrice": "100",
+            "lastFundingRate": "0", "nextFundingTime": 0, "time": 1000,
+        },
+        {"symbol": "ETHUSDT", "openInterest": "1"},
+        [],
+        observed_at_ms=1000,
+    )
+    assert snapshot["open_interest"] is None
+    assert snapshot["open_interest_error"] == "symbol_mismatch_or_invalid_response"
+
+
 def test_build_derivatives_snapshot_rejects_symbol_mismatch_and_invalid_prices():
     with pytest.raises(ValueError, match="symbol does not match"):
         build_derivatives_snapshot(
