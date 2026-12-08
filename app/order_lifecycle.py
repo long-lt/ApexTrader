@@ -60,6 +60,7 @@ class OrderLifecycle:
             "FILLED": OrderState.FILLED,
             "CANCELED": OrderState.CANCELED,
             "EXPIRED": OrderState.CANCELED,
+            "EXPIRED_IN_MATCH": OrderState.CANCELED,
             "REJECTED": OrderState.REJECTED,
         }
         if normalized not in mapping:
