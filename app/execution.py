@@ -248,43 +248,14 @@ class ExecutionService:
             )
             self.store.set_order_recovery_stage(client_order_id, "RESOLVED")
             return {"status": lifecycle.state.value, "executed_qty": "0"}
-        if avg_price <= 0:
-            self.store.set_state("trading_state", "HALTED")
-            raise RuntimeError("Executed order has no valid average fill price; manual reconciliation required")
-
         stop_distance = abs(signal.reference_price - signal.stop_price)
         target_distance = abs(signal.take_profit_price - signal.reference_price)
-        if stop_distance <= 0 or target_distance <= 0:
-            self.store.set_state("trading_state", "HALTED")
-            raise RuntimeError("Signal has invalid protection distances")
-        if signal.side is Side.LONG:
-            stop_price = avg_price - stop_distance
-            take_price = avg_price + target_distance
-        else:
-            stop_price = avg_price + stop_distance
-            take_price = avg_price - target_distance
-
-        self.store.set_order_recovery_stage(client_order_id, "PROTECTION_PENDING")
-        if signal.side is Side.LONG:
-            stop_price = round_to_tick(stop_price, filters.tick_size, round_up=False)
-            take_price = round_to_tick(take_price, filters.tick_size, round_up=True)
-        else:
-            stop_price = round_to_tick(stop_price, filters.tick_size, round_up=True)
-            take_price = round_to_tick(take_price, filters.tick_size, round_up=False)
-        if stop_price <= 0 or take_price <= 0:
-            self.store.set_state("trading_state", "HALTED")
-            raise RuntimeError("Rebased protective price is not positive")
-        if (signal.side is Side.LONG and not (stop_price < avg_price < take_price)) or (
-            signal.side is Side.SHORT and not (take_price < avg_price < stop_price)
-        ):
-            self.store.set_state("trading_state", "HALTED")
-            raise RuntimeError("Rounded protective prices are not on the correct side of the fill")
-
         exit_side = signal.side.exit_order_side
         stop_client_id = f"apxs_{signal.signal_id[:20]}"
         take_client_id = f"apxt_{signal.signal_id[:20]}"
         stop: dict[str, Any] | None = None
         take: dict[str, Any] | None = None
+        self.store.set_order_recovery_stage(client_order_id, "PROTECTION_PENDING")
         try:
             if avg_price <= 0:
                 raise RuntimeError("Executed order has no valid average fill price")
