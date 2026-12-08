@@ -150,6 +150,48 @@ class Store:
                 ),
             )
 
+    def get_order(self, client_order_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM orders WHERE client_order_id=?", (client_order_id,)
+            ).fetchone()
+        return dict(row) | {"payload": json.loads(row["payload"])} if row else None
+
+    def set_order_recovery_stage(self, client_order_id: str, stage: str) -> None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM orders WHERE client_order_id=?", (client_order_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"Unknown order {client_order_id}")
+            payload = json.loads(row["payload"])
+            payload.setdefault("_recovery", {})["stage"] = stage
+            conn.execute(
+                "UPDATE orders SET payload=?, updated_at=datetime('now') WHERE client_order_id=?",
+                (json.dumps(payload, default=str), client_order_id),
+            )
+
+    def pending_entry_orders(self) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM orders
+                WHERE order_type='MARKET' AND (
+                    status IN ('SUBMITTING', 'UNKNOWN', 'NEW', 'PARTIALLY_FILLED')
+                    OR json_extract(payload, '$._recovery.stage') IN ('SUBMITTING', 'PROTECTION_PENDING')
+                )
+                ORDER BY updated_at, client_order_id
+                """
+            ).fetchall()
+        return [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
+
+    def fill_quantity_for_order(self, client_order_id: str) -> Decimal:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT quantity FROM fills WHERE client_order_id=?", (client_order_id,)
+            ).fetchall()
+        return sum((Decimal(str(row["quantity"])) for row in rows), Decimal("0"))
+
     def add_fill(
         self,
         *,
@@ -162,6 +204,19 @@ class Store:
         payload: dict[str, Any],
     ) -> bool:
         with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT quantity, price, commission FROM fills WHERE symbol=? AND trade_id=?",
+                (symbol, trade_id),
+            ).fetchone()
+            if existing is not None:
+                expected = (str(quantity), str(price), str(commission))
+                actual = (
+                    str(existing["quantity"]), str(existing["price"]),
+                    str(existing["commission"]),
+                )
+                if actual != expected:
+                    raise ValueError(f"Conflicting duplicate fill {symbol}:{trade_id}")
+                return False
             cursor = conn.execute(
                 """
                 INSERT OR IGNORE INTO fills(
