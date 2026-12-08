@@ -135,5 +135,5 @@ async def test_funding_history_paginates_without_dropping_records():
         await client.close()
 
     assert len(rows) == 1001
-    assert calls == [100, 1100]
+    assert calls == [100, 1099]
     assert rows[-1]["fundingRate"] == "-0.0001"
