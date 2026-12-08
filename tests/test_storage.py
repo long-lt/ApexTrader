@@ -24,3 +24,30 @@ def test_position_ledger_survives_store_reopen_and_calculates_stop_risk(tmp_path
     assert reopened.total_open_stop_risk() == Decimal("1.0")
     reopened.close_position("BTCUSDT", "test")
     assert reopened.open_positions() == []
+
+
+def test_pending_entry_orders_and_fill_deduplication_are_durable(tmp_path):
+    store = Store(str(tmp_path / "bot.sqlite3"))
+    store.upsert_order(
+        client_order_id="apx-pending", symbol="BTCUSDT", signal_id="signal-pending",
+        order_type="MARKET", side="BUY", quantity=Decimal("0.01"),
+        executed_qty=Decimal("0.01"), average_price=Decimal("50000"),
+        status="FILLED", payload={"_signal": {"side": "LONG"}},
+    )
+    store.set_order_recovery_stage("apx-pending", "PROTECTION_PENDING")
+    assert [row["client_order_id"] for row in store.pending_entry_orders()] == ["apx-pending"]
+
+    assert store.add_fill(
+        trade_id="trade-1", client_order_id="apx-pending", symbol="BTCUSDT",
+        quantity=Decimal("0.01"), price=Decimal("50000"), commission=Decimal("0.1"),
+        payload={"id": 1},
+    )
+    assert not store.add_fill(
+        trade_id="trade-1", client_order_id="apx-pending", symbol="BTCUSDT",
+        quantity=Decimal("0.01"), price=Decimal("50000"), commission=Decimal("0.1"),
+        payload={"id": 1},
+    )
+    assert store.fill_quantity_for_order("apx-pending") == Decimal("0.01")
+
+    store.set_order_recovery_stage("apx-pending", "PROTECTED")
+    assert store.pending_entry_orders() == []
