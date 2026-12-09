@@ -609,7 +609,7 @@ class ExecutionService:
                 expected_sign = Decimal("1") if str(order["side"]).upper() == "BUY" else Decimal("-1")
                 if amount != 0 and (
                     amount * expected_sign <= 0
-                    or abs(amount) > executed_qty + Decimal("0.00000001")
+                    or abs(abs(amount) - executed_qty) > Decimal("0.00000001")
                 ):
                     self.store.set_state("trading_state", "HALTED")
                     self.store.set_order_recovery_stage(client_id, "MANUAL_REVIEW_REQUIRED")

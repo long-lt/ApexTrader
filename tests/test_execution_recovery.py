@@ -64,6 +64,24 @@ async def test_protected_position_and_ledger_pending_stage_are_atomic(tmp_path):
     assert store.pending_entry_orders() == []
 
 
+async def test_recovery_does_not_close_a_smaller_unrelated_position(tmp_path):
+    store = Store(str(tmp_path / "bot.sqlite3"))
+    store.upsert_order(
+        client_order_id="apx_later", symbol="BTCUSDT", signal_id="laterposition1234567890",
+        order_type="MARKET", side="BUY", quantity=Decimal("0.01"),
+        executed_qty=Decimal("0.01"), average_price=Decimal("50000"),
+        status="SUBMITTING", payload={"_recovery": {"stage": "PROTECTION_PENDING"}},
+    )
+    client = FakeClient()
+    client.amount = Decimal("0.005")
+    service = ExecutionService(client, store)
+
+    assert await service._recover_pending_entries() is False
+    assert client.close_calls == 0
+    assert client.amount == Decimal("0.005")
+    assert store.get_order("apx_later")["payload"]["_recovery"]["stage"] == "MANUAL_REVIEW_REQUIRED"
+
+
 async def test_restart_recovery_flattens_filled_unprotected_entry_and_marks_resolved(tmp_path):
     store = Store(str(tmp_path / "bot.sqlite3"))
     store.upsert_order(

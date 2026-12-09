@@ -40,7 +40,7 @@ def build_derivatives_snapshot(
         not mark.is_finite() or not index.is_finite() or not funding_rate.is_finite()
         or mark <= ZERO or index <= ZERO
     ):
-        raise ValueError("Binance returned invalid mark/index/funding data")
+        raise ValueError("Binance returned non-positive or non-finite mark/index/funding data")
 
     source_time = premium_index.get("time")
     if source_time is None:
