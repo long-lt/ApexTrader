@@ -597,7 +597,6 @@ class ExecutionService:
                 if status in terminal:
                     self.store.set_order_recovery_stage(client_id, "MANUAL_REVIEW_REQUIRED")
                 self.store.set_state("trading_state", "HALTED")
-                self.store.set_state("trading_state", "HALTED")
                 self.store.add_event(
                     "PENDING_ENTRY_POSITION_UNVERIFIED",
                     {"client_order_id": client_id, "error": str(exc), "manual_review_required": True},
@@ -631,10 +630,11 @@ class ExecutionService:
                 return False
 
             cleanup_error: str | None = None
-            try:
-                await self._cancel_known_protection(symbol, algo_ids)
-            except Exception as exc:
-                cleanup_error = str(exc)
+            if amount != 0:
+                try:
+                    await self._cancel_known_protection(symbol, algo_ids)
+                except Exception as exc:
+                    cleanup_error = str(exc)
 
             closed = amount == 0
             if amount != 0:
@@ -710,19 +710,6 @@ class ExecutionService:
                     symbol,
                 )
                 return False
-            if local:
-                try:
-                    await self._cancel_known_protection(
-                        symbol, {local["stop_client_id"], local["take_client_id"]}
-                    )
-                except Exception as exc:
-                    self.store.set_state("trading_state", "HALTED")
-                    self.store.add_event(
-                        "ORPHAN_PROTECTION_CLEANUP_FAILED",
-                        {"error": str(exc), "manual_review_required": True},
-                        symbol,
-                    )
-                    return False
             self.store.close_position(symbol, "position_absent_on_exchange_during_reconciliation")
             self.store.add_event("POSITION_CLOSED_RECONCILED", {}, symbol)
 
