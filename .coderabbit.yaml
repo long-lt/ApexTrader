@@ -1,0 +1,76 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+# Repository-level CodeRabbit settings for ApexTrader.
+language: vi-VN
+reviews:
+  profile: assertive
+  request_changes_workflow: false
+  high_level_summary: true
+  poem: false
+  review_status: true
+  review_details: true
+  review_progress: true
+  commit_status: true
+  collapse_walkthrough: false
+  sequence_diagrams: false
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    ignore_title_keywords:
+      - WIP
+      - DO NOT MERGE
+  tools:
+    ruff:
+      enabled: true
+    github-checks:
+      enabled: true
+  path_instructions:
+    - path: "app/binance.py"
+      instructions: |
+        Treat this file as the exchange security boundary.
+        - Verify every authenticated or mutating request remains pinned to Binance USD-M Futures Demo.
+        - Check HMAC signing, timestamp/recvWindow handling, parameter encoding, endpoint/method compatibility, and API error classification.
+        - A timeout or ambiguous 5xx on an order mutation must be treated as UNKNOWN and reconciled by its client order ID; never recommend blind retry.
+        - Verify that income and funding pagination cannot silently omit or duplicate records.
+        - Never suggest adding Live endpoints, withdrawal APIs, or credentials to source code/logs.
+    - path: "app/execution.py"
+      instructions: |
+        Review as safety-critical order execution code.
+        - Check idempotent client IDs, legal order-state transitions, UNKNOWN outcome recovery, partial-fill handling, and confirmation that an unfilled remainder is terminal before proceeding.
+        - Protective stop and take-profit orders must be based on actual fills and valid exchange tick sizes.
+        - Check both protective Algo orders, sibling cancellation, emergency reduce-only close, and post-action exchange-state verification.
+        - Flag any path that can leave an open position unprotected, accidentally increase exposure, close more than the position, or resume entries while reconciliation is uncertain.
+    - path: "app/order_lifecycle.py"
+      instructions: |
+        Check the order state machine for all Binance terminal and intermediate states, legal transitions, and safe handling of UNKNOWN and partial fills. Terminal states must not be reopened.
+    - path: "app/perpetual_risk.py"
+      instructions: |
+        Check maintenance-bracket selection, boundary conditions, cumulative maintenance calculations, leverage caps, and long/short liquidation formulas independently.
+        Verify isolated and cross-margin calculations do not mix account balances. Liquidation prices are estimates and must not be described as exchange-exact.
+        Use Decimal for monetary and quantity arithmetic; flag unsafe division, invalid brackets, or missing-data defaults that could understate risk.
+    - path: "app/engine.py"
+      instructions: |
+        Check that all risk gates run before any new order, incomplete or stale account/market data fails closed, and the live strategy rules remain unchanged unless explicitly requested.
+        Cross-margin health must use the cross-wallet balance and cross unrealized PnL, not total account margin balance.
+        Check that daily/weekly PnL includes realized PnL, fees, funding and unrealized exposure without double counting.
+    - path: "app/risk.py"
+      instructions: |
+        Review position sizing, portfolio and symbol notional caps, reserved stop risk, balance checks, and exchange lot/tick filters.
+        Look for rounding that increases risk, Decimal precision errors, limit bypasses, or missing rejection paths.
+    - path: "app/reconciliation.py"
+      instructions: |
+        Verify local/exchange position matching by symbol, side and quantity, including zero positions, partial closes and unknown exchange states.
+        Untracked or mismatched exchange exposure and missing protection must fail closed; never silently mark an unresolved position as reconciled.
+    - path: "app/research/**"
+      instructions: |
+        Check for look-ahead bias, stale-signal replay, candle timestamp mistakes, optimistic fills on gaps, same-candle stop/target ambiguity, and incomplete end-of-data handling.
+        Verify fees, slippage, funding cashflows, leverage, maintenance brackets, liquidation assumptions, drawdown, profit factor and expectancy.
+        Keep all liquidation and OHLC results clearly labeled as simulation estimates, not guaranteed exchange outcomes.
+    - path: "app/market/**"
+      instructions: |
+        Verify mark/index basis, funding units and timestamps, open-interest units, symbol consistency, missing/stale data behavior, and public endpoint limits.
+        Market-intelligence fields are analytics only and must not silently alter the Hybrid strategy or risk limits.
+    - path: "tests/**"
+      instructions: |
+        Prioritize failure-path and boundary tests: timeouts, ambiguous 5xx responses, partial fills, cancellation races, missing/duplicate fills, missing protection, restart recovery, bracket boundaries, gap fills, funding pagination, and look-ahead prevention.
+        Unit tests must remain deterministic and must not submit real or Demo exchange orders.
