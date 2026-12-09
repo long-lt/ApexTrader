@@ -1,5 +1,7 @@
 from decimal import Decimal
 
+import pytest
+
 from app.models import Side
 from app.perpetual_risk import (
     MaintenanceBracket,
@@ -21,6 +23,13 @@ def schedule():
             ),
         ),
     )
+
+
+def test_maintenance_bracket_rejects_negative_maintenance_inside_tier():
+    with pytest.raises(ValueError, match="cumulative maintenance"):
+        MaintenanceBracket(
+            Decimal("0"), Decimal("50000"), Decimal("0.01"), Decimal("1"), 20
+        )
 
 
 def test_maintenance_bracket_changes_with_notional():

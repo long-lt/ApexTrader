@@ -84,6 +84,20 @@ async def test_http_503_service_unavailable_is_a_definite_failure():
 
 
 @pytest.mark.asyncio
+async def test_http_503_plain_text_service_unavailable_is_ambiguous():
+    async def handler(_request):
+        return httpx.Response(503, text="503 Service Unavailable")
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = BinanceFuturesClient(settings(), http=http)
+    try:
+        with pytest.raises(OrderOutcomeUnknown):
+            await client.place_market_order("BTCUSDT", "BUY", Decimal("0.01"), "apx-503-text")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_http_500_internal_error_is_treated_as_ambiguous_order_outcome():
     async def handler(_request):
         return httpx.Response(500, json={"code": -1000, "msg": "Internal server error."})

@@ -23,7 +23,12 @@ class FakeClient:
         return dict(self.order)
 
     async def positions(self, symbol=None):
+        if self.amount == 0:
+            return []
         return [{"symbol": symbol, "positionAmt": str(self.amount)}]
+
+    async def open_orders(self, symbol):
+        return []
 
     async def open_algo_orders(self, symbol):
         return []
@@ -36,6 +41,27 @@ class FakeClient:
         self.close_calls += 1
         self.amount = Decimal("0")
         return {"status": "FILLED", "executedQty": str(quantity)}
+
+
+async def test_protected_position_and_ledger_pending_stage_are_atomic(tmp_path):
+    store = Store(str(tmp_path / "bot.sqlite3"))
+    store.upsert_order(
+        client_order_id="apx_protected", symbol="BTCUSDT", signal_id="12345678901234567890",
+        order_type="MARKET", side="BUY", quantity=Decimal("0.01"),
+        executed_qty=Decimal("0.01"), average_price=Decimal("50000"),
+        status="SUBMITTING",
+        payload={"_recovery": {"stage": "PROTECTION_PENDING"}},
+    )
+    store.save_position(
+        symbol="BTCUSDT", side="LONG", quantity=Decimal("0.01"),
+        entry_price=Decimal("50000"), stop_price=Decimal("49000"),
+        take_profit_price=Decimal("52000"), stop_client_id="apxs_12345678901234567890",
+        take_client_id="apxt_12345678901234567890", stop_algo_id=1, take_algo_id=2,
+        state="PROTECTED", payload={}, entry_client_order_id="apx_protected",
+    )
+    order = store.get_order("apx_protected")
+    assert order["payload"]["_recovery"]["stage"] == "FILL_LEDGER_PENDING"
+    assert store.pending_entry_orders() == []
 
 
 async def test_restart_recovery_flattens_filled_unprotected_entry_and_marks_resolved(tmp_path):

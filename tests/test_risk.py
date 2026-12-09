@@ -23,8 +23,8 @@ def test_risk_manager_approves_within_limits():
         current_total_risk=Decimal("0"), symbol_has_position=False, filters=filters(),
     )
     assert decision.approved
-    assert decision.quantity == Decimal("12.500")
-    assert decision.risk_amount == Decimal("25.000")
+    assert decision.quantity == Decimal("11.904")
+    assert decision.risk_amount == Decimal("24.9984")
 
 
 def test_daily_loss_lock_rejects_new_trades():

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from decimal import Decimal
 
 from app.indicators import add_indicators, candle_frame
@@ -32,6 +33,8 @@ class HybridStrategy:
         candles_15m: list[Candle],
         mark_price: Decimal,
         now_ms: int,
+        *,
+        mark_source_time_ms: int | None = None,
     ) -> TradingSignal | None:
         # Ignore the still-forming candle; close_time must be strictly before now.
         h1 = [c for c in candles_1h if c.close_time < now_ms]
@@ -43,9 +46,20 @@ class HybridStrategy:
         if not self._fresh_contiguous(m15, 900_000, now_ms):
             return None
         # The trend filter uses only EMA50/EMA200; hourly RSI is not a strategy gate.
-        h = add_indicators(candle_frame(h1)).dropna(subset=["ema50", "ema200"])
-        m = add_indicators(candle_frame(m15)).dropna()
+        required = ("open", "high", "low", "close", "volume")
+        if any(
+            not math.isfinite(float(getattr(candle, field)))
+            for candle in (h1[-1], m15[-1])
+            for field in required
+        ):
+            return None
+        h_all = add_indicators(candle_frame(h1))
+        m_all = add_indicators(candle_frame(m15))
+        h = h_all.dropna(subset=["ema50", "ema200"])
+        m = m_all.dropna()
         if len(h) < 2 or len(m) < 2:
+            return None
+        if h.index[-1] != h_all.index[-1] or m.index[-1] != m_all.index[-1]:
             return None
         trend, prior_trend = h.iloc[-1], h.iloc[-2]
         entry = m.iloc[-1]
@@ -71,4 +85,7 @@ class HybridStrategy:
             f"1h trend confirmed; 15m Donchian-20 breakout; "
             f"RSI={entry.rsi14:.1f}; volume_ratio={entry.volume / entry.volume_sma20:.2f}"
         )
-        return TradingSignal(signal_id, symbol, side, "15m", int(entry.close_time), mark_price, atr, stop, target, reason)
+        return TradingSignal(
+            signal_id, symbol, side, "15m", int(entry.close_time), mark_price,
+            atr, stop, target, reason, mark_source_time_ms,
+        )

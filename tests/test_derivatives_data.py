@@ -22,6 +22,7 @@ def test_build_derivatives_snapshot_calculates_basis_and_open_interest_change():
         },
         {"symbol": "BTCUSDT", "openInterest": "10"},
         [
+            {"timestamp": 500, "sumOpenInterest": "Infinity", "sumOpenInterestValue": "800"},
             {"timestamp": 1000, "sumOpenInterest": "8", "sumOpenInterestValue": "800"},
             {"timestamp": 2000, "sumOpenInterest": "10", "sumOpenInterestValue": "1000"},
         ],
@@ -32,6 +33,7 @@ def test_build_derivatives_snapshot_calculates_basis_and_open_interest_change():
     assert Decimal(snapshot["open_interest_notional_usdt"]) == Decimal("1010")
     assert Decimal(snapshot["open_interest_change_pct"]) == Decimal("25")
     assert snapshot["open_interest_history_available"] is True
+    assert len(snapshot["open_interest_history"]) == 2
 
 
 def test_build_derivatives_snapshot_allows_missing_open_interest_but_rejects_stale_mark():
@@ -62,6 +64,21 @@ def test_build_derivatives_snapshot_ignores_optional_open_interest_symbol_mismat
     )
     assert snapshot["open_interest"] is None
     assert snapshot["open_interest_error"] == "symbol_mismatch_or_invalid_response"
+
+
+def test_build_derivatives_snapshot_treats_non_finite_optional_oi_as_unavailable():
+    snapshot = build_derivatives_snapshot(
+        "BTCUSDT",
+        {
+            "symbol": "BTCUSDT", "markPrice": "100", "indexPrice": "100",
+            "lastFundingRate": "0", "nextFundingTime": 0, "time": 1000,
+        },
+        {"symbol": "BTCUSDT", "openInterest": "Infinity"},
+        [], observed_at_ms=1000,
+    )
+    assert snapshot["open_interest"] is None
+    assert snapshot["open_interest_available"] is False
+    assert snapshot["open_interest_error"] == "missing_or_invalid_open_interest"
 
 
 def test_build_derivatives_snapshot_rejects_symbol_mismatch_and_invalid_prices():
@@ -138,7 +155,8 @@ async def test_funding_history_paginates_without_dropping_records():
             ]
         else:
             rows = [
-                {"symbol": "BTCUSDT", "fundingTime": 1100, "fundingRate": "-0.0001"}
+                {"symbol": "BTCUSDT", "fundingTime": 1099, "fundingRate": "0.0001"},
+                {"symbol": "BTCUSDT", "fundingTime": 1100, "fundingRate": "-0.0001"},
             ]
         return httpx.Response(200, json=rows)
 
@@ -150,5 +168,6 @@ async def test_funding_history_paginates_without_dropping_records():
         await client.close()
 
     assert len(rows) == 1001
+    assert sum(1 for row in rows if row["fundingTime"] == 1099) == 1
     assert calls == [100, 1099]
     assert rows[-1]["fundingRate"] == "-0.0001"

@@ -23,7 +23,11 @@ class MaintenanceBracket:
             raise ValueError("Invalid maintenance bracket notional range")
         if not ZERO <= self.maintenance_rate < Decimal("1"):
             raise ValueError("Maintenance rate must be in [0, 1)")
-        if self.cumulative < ZERO or self.max_leverage < 1:
+        if (
+            self.cumulative < ZERO
+            or self.cumulative > self.notional_floor * self.maintenance_rate
+            or self.max_leverage < 1
+        ):
             raise ValueError("Invalid cumulative maintenance amount or leverage")
 
     def maintenance_margin(self, notional: Decimal) -> Decimal:
@@ -90,7 +94,8 @@ class MaintenanceSchedule:
                 candidate = (
                     isolated_wallet + quantity * entry_price + bracket.cumulative
                 ) / denominator
-            candidate = max(ZERO, candidate)
+            if candidate <= ZERO:
+                continue
             candidate_notional = quantity * candidate
             if bracket.notional_floor <= candidate_notional <= bracket.notional_cap:
                 return candidate

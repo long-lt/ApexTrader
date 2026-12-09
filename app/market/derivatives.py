@@ -11,7 +11,7 @@ DEFAULT_MAX_MARK_AGE_MS = 90_000
 def _optional_decimal(value: Any) -> Decimal | None:
     try:
         result = Decimal(str(value))
-        return result if result >= ZERO else None
+        return result if result.is_finite() and result >= ZERO else None
     except (ArithmeticError, TypeError, ValueError):
         return None
 
@@ -36,8 +36,11 @@ def build_derivatives_snapshot(
     mark = Decimal(str(premium_index["markPrice"]))
     index = Decimal(str(premium_index["indexPrice"]))
     funding_rate = Decimal(str(premium_index["lastFundingRate"]))
-    if mark <= ZERO or index <= ZERO:
-        raise ValueError("Binance returned non-positive mark/index price")
+    if (
+        not mark.is_finite() or not index.is_finite() or not funding_rate.is_finite()
+        or mark <= ZERO or index <= ZERO
+    ):
+        raise ValueError("Binance returned invalid mark/index/funding data")
 
     source_time = premium_index.get("time")
     if source_time is None:
@@ -63,7 +66,12 @@ def build_derivatives_snapshot(
             timestamp = int(row["timestamp"])
             amount = Decimal(str(row["sumOpenInterest"]))
             notional = Decimal(str(row.get("sumOpenInterestValue", "0")))
-            if amount < ZERO or notional < ZERO:
+            if (
+                not amount.is_finite()
+                or not notional.is_finite()
+                or amount < ZERO
+                or notional < ZERO
+            ):
                 continue
             history_rows.append({
                 "timestamp": timestamp,

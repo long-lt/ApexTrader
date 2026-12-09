@@ -177,9 +177,14 @@ class Store:
                 """
                 SELECT * FROM orders
                 WHERE order_type='MARKET' AND (
-                    status IN ('SUBMITTING', 'UNKNOWN', 'NEW', 'PARTIALLY_FILLED')
-                    OR json_extract(payload, '$._recovery.stage') IN
+                    json_extract(payload, '$._recovery.stage') IN
                        ('SUBMITTING', 'CANCEL_REQUESTED', 'PROTECTION_PENDING')
+                    OR (
+                        status IN ('SUBMITTING', 'UNKNOWN', 'NEW', 'PARTIALLY_FILLED')
+                        AND COALESCE(json_extract(payload, '$._recovery.stage'), '') NOT IN
+                            ('FILL_LEDGER_PENDING', 'PROTECTED', 'RESOLVED',
+                             'RESOLVED_BY_RECOVERY_CLOSE', 'MANUAL_REVIEW_REQUIRED')
+                    )
                 )
                 ORDER BY updated_at, client_order_id
                 """
@@ -254,6 +259,7 @@ class Store:
         take_algo_id: str | int | None,
         state: str,
         payload: dict[str, Any],
+        entry_client_order_id: str | None = None,
     ) -> None:
         with self._connect() as conn:
             conn.execute(
@@ -278,6 +284,19 @@ class Store:
                     state, json.dumps(payload, default=str),
                 ),
             )
+            if entry_client_order_id:
+                order_row = conn.execute(
+                    "SELECT payload FROM orders WHERE client_order_id=?",
+                    (entry_client_order_id,),
+                ).fetchone()
+                if order_row is None:
+                    raise KeyError(f"Unknown entry order {entry_client_order_id}")
+                order_payload = json.loads(order_row["payload"])
+                order_payload.setdefault("_recovery", {})["stage"] = "FILL_LEDGER_PENDING"
+                conn.execute(
+                    "UPDATE orders SET payload=?, updated_at=datetime('now') WHERE client_order_id=?",
+                    (json.dumps(order_payload, default=str), entry_client_order_id),
+                )
 
     def open_positions(self) -> list[dict[str, Any]]:
         with self._connect() as conn:

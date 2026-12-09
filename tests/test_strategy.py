@@ -32,7 +32,7 @@ def test_current_unclosed_candle_is_ignored():
     assert result is None
 
 
-def test_strategy_emits_long_signal_only_after_a_fresh_breakout_candle_closes():
+def make_breakout_market():
     h1 = make_candles(230, 3_600_000, start=100, step=0.1)
     m15 = make_candles(920, 900_000, start=100, step=0.025)
     closes = [Decimal("123") - Decimal("0.25") * index for index in range(20)] + [Decimal("123.2")]
@@ -47,27 +47,45 @@ def test_strategy_emits_long_signal_only_after_a_fresh_breakout_candle_closes():
             Decimal(str(close)), Decimal("200") if offset == len(closes) - 1 else Decimal("100"),
             open_time + 900_000 - 1,
         )
+    return h1, m15, len(h1) * 3_600_000
 
-    now_ms = len(h1) * 3_600_000
+
+def test_strategy_emits_long_signal_only_after_a_fresh_breakout_candle_closes():
+    h1, m15, now_ms = make_breakout_market()
     strategy = HybridStrategy()
-    # The breakout candle is still forming at this timestamp, so it cannot signal.
-    assert strategy.evaluate(
-        "BTCUSDT", h1, m15, Decimal("123.2"), now_ms - 1
-    ) is None
-
-    signal = strategy.evaluate("BTCUSDT", h1, m15, Decimal("123.2"), now_ms)
+    assert strategy.evaluate("BTCUSDT", h1, m15, Decimal("123.2"), now_ms - 1) is None
+    signal = strategy.evaluate(
+        "BTCUSDT", h1, m15, Decimal("123.2"), now_ms,
+        mark_source_time_ms=now_ms,
+    )
     assert signal is not None
     assert signal.side is Side.LONG
+    assert signal.mark_source_time_ms == now_ms
 
 
 def test_strategy_rejects_stale_or_gapped_market_candles():
-    h1 = make_candles(230, 3_600_000)
-    m15 = make_candles(920, 900_000)
-    now_ms = len(h1) * 3_600_000
+    h1, m15, now_ms = make_breakout_market()
     strategy = HybridStrategy()
-
-    assert strategy.evaluate("BTCUSDT", h1, m15, Decimal("120"), now_ms + 3 * 900_000) is None
-
+    assert strategy.evaluate("BTCUSDT", h1, m15, Decimal("123.2"), now_ms) is not None
+    assert strategy.evaluate(
+        "BTCUSDT", h1, m15, Decimal("123.2"), now_ms + 3 * 900_000
+    ) is None
     gapped = m15.copy()
     gapped.pop(-2)
-    assert strategy.evaluate("BTCUSDT", h1, gapped, Decimal("120"), now_ms) is None
+    assert strategy.evaluate("BTCUSDT", h1, gapped, Decimal("123.2"), now_ms) is None
+
+
+def test_strategy_rejects_non_finite_latest_closed_candle_without_backshifting():
+    h1, m15, now_ms = make_breakout_market()
+    assert HybridStrategy().evaluate(
+        "BTCUSDT", h1, m15, Decimal("123.2"), now_ms
+    ) is not None
+    invalid = m15.copy()
+    last = invalid[-1]
+    invalid[-1] = Candle(
+        last.open_time, last.open, last.high, last.low, last.close,
+        Decimal("NaN"), last.close_time,
+    )
+    assert HybridStrategy().evaluate(
+        "BTCUSDT", h1, invalid, Decimal("123.2"), now_ms
+    ) is None

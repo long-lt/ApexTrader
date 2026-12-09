@@ -41,6 +41,7 @@ class TradingSignal:
     stop_price: Decimal
     take_profit_price: Decimal
     reason: str
+    mark_source_time_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

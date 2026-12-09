@@ -81,11 +81,13 @@ class BinanceFuturesClient:
             if signed and self._is_order_mutation(method, path):
                 code = detail.get("code") if isinstance(detail, dict) else None
                 message = str(detail.get("msg", "")) if isinstance(detail, dict) else str(detail)
-                known_503_failure = response.status_code == 503 and any(
-                    phrase in message for phrase in (
-                        "Service Unavailable",
+                known_503_failure = (
+                    response.status_code == 503
+                    and isinstance(detail, dict)
+                    and message.strip() in {
+                        "Service Unavailable.",
                         "Request throttled by system-level protection",
-                    )
+                    }
                 )
                 unknown_5xx = response.status_code >= 500 and not known_503_failure
                 if response.status_code == 408 or code in {-1000, -1001, -1006, -1007} or unknown_5xx:

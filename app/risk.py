@@ -86,12 +86,16 @@ class RiskManager:
         stop_distance = abs(signal.reference_price - signal.stop_price)
         if stop_distance <= 0:
             return RiskDecision(False, "Invalid stop distance")
+        if filters.tick_size <= 0:
+            return RiskDecision(False, "Exchange tick size is invalid")
+        # Reserve one adverse tick for stop rounding after the actual fill.
+        conservative_stop_distance = stop_distance + filters.tick_size
         risk_budget = equity * self.limits.risk_per_trade
         remaining_risk = equity * self.limits.max_total_risk - current_total_risk
         risk_budget = min(risk_budget, remaining_risk)
         if risk_budget <= 0:
             return RiskDecision(False, "Total open risk limit reached")
-        qty_by_risk = risk_budget / stop_distance
+        qty_by_risk = risk_budget / conservative_stop_distance
         symbol_notional_cap = equity * self.limits.max_symbol_notional_equity
         total_notional_remaining = equity * self.limits.max_total_notional_equity - current_total_notional
         notional_cap = min(symbol_notional_cap, total_notional_remaining)
@@ -104,7 +108,7 @@ class RiskManager:
             min(qty_by_risk, qty_by_notional, filters.max_qty), filters.step_size
         )
         notional = quantity * signal.reference_price
-        actual_risk = quantity * stop_distance
+        actual_risk = quantity * conservative_stop_distance
         if quantity < filters.min_qty:
             return RiskDecision(False, "Quantity is below exchange minimum")
         if notional < filters.min_notional:

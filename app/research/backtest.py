@@ -137,7 +137,8 @@ class BacktestEngine:
                     raise ValueError("Funding event price must be positive")
                 return point.price
             # Avoid using the current candle close if funding settles before that close.
-            for previous in reversed(ordered[:candle_index + 1]):
+            for previous_index in range(candle_index, -1, -1):
+                previous = ordered[previous_index]
                 if previous.close_time < point.timestamp_ms:
                     return previous.close
             return fallback

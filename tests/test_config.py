@@ -1,6 +1,22 @@
 import pytest
 from pydantic import ValidationError
 
+_ENV_KEYS = (
+    "APP_ENV", "BINANCE_REST_URL", "BINANCE_WS_URL", "BINANCE_API_KEY",
+    "BINANCE_API_SECRET", "SYMBOLS", "POLL_SECONDS", "LEVERAGE",
+    "TRADING_ENABLED", "DEMO_ORDER_ACKNOWLEDGED", "RISK_PER_TRADE",
+    "MAX_TOTAL_RISK", "MAX_DAILY_LOSS", "MAX_WEEKLY_LOSS", "MAX_DRAWDOWN",
+    "MAX_OPEN_POSITIONS", "MAX_SYMBOL_NOTIONAL_EQUITY",
+    "MAX_TOTAL_NOTIONAL_EQUITY", "MAX_SPREAD_BPS", "MAX_STOP_DISTANCE_PCT",
+    "DATABASE_PATH", "TELEGRAM_BOT_TOKEN", "TELEGRAM_ALLOWED_USER_IDS",
+)
+
+
+@pytest.fixture(autouse=True)
+def clear_settings_environment(monkeypatch):
+    for key in _ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+
 from app.config import DEMO_REST_URL, DEMO_WS_URL, Settings
 
 

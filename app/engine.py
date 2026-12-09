@@ -91,7 +91,9 @@ class TradingEngine:
                     self.store.add_event("MARKET_DATA_REJECTED", {"reason": "spread too wide", "spread_bps": spread_bps}, symbol)
                     continue
                 signal = self.strategy.evaluate(
-                    symbol, parse_klines(h1_raw), parse_klines(m15_raw), mark, int(time.time() * 1000)
+                    symbol, parse_klines(h1_raw), parse_klines(m15_raw), mark,
+                    int(time.time() * 1000),
+                    mark_source_time_ms=int(snapshot["source_time_ms"]),
                 )
                 if not signal:
                     continue
@@ -115,6 +117,23 @@ class TradingEngine:
                 logger.exception("Scan failed for %s", symbol)
                 self.store.add_event("SCAN_ERROR", {"symbol": symbol}, symbol)
         return results
+
+    @staticmethod
+    def _positions_signature(rows: list[dict]) -> tuple[tuple[str, ...], ...]:
+        """Stable exposure identity, excluding mark price and unrealized PnL noise."""
+        signature = []
+        for row in rows:
+            amount = Decimal(str(row.get("positionAmt", "0")))
+            if amount == 0:
+                continue
+            signature.append(tuple(
+                str(row.get(key, ""))
+                for key in (
+                    "symbol", "positionAmt", "entryPrice", "isolatedWallet",
+                    "isolatedMargin", "positionSide", "breakEvenPrice",
+                )
+            ))
+        return tuple(sorted(signature))
 
     async def _evaluate_and_execute(self, signal: TradingSignal) -> None:
         account, positions, info = await asyncio.gather(
@@ -176,6 +195,71 @@ class TradingEngine:
             self.client.income_history(int(day_start.timestamp() * 1000)),
         )
         pnl_types = {"REALIZED_PNL", "COMMISSION", "FUNDING_FEE"}
+        # Re-snapshot after income-history awaits so positions closed during
+        # that interval cannot contribute stale unrealized PnL to the loss gates.
+        account_after, positions_after = await asyncio.gather(
+            self.client.account(), self.client.positions()
+        )
+        if any("positionAmt" not in row for row in positions_after):
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "PNL_SNAPSHOT_INCONSISTENT",
+                {"reason": "Position response omitted positionAmt after income-history read",
+                 "manual_review_required": True},
+                signal.symbol,
+            )
+            return
+        active_after = [row for row in positions_after if Decimal(str(row["positionAmt"])) != 0]
+        if self._positions_signature(active_after) != self._positions_signature(active):
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "PNL_SNAPSHOT_INCONSISTENT",
+                {"reason": "Exchange exposure changed while income history was being read",
+                 "before": self._positions_signature(active),
+                 "after": self._positions_signature(active_after),
+                 "manual_review_required": True},
+                signal.symbol,
+            )
+            return
+        local_after = self.store.open_positions()
+        stable_report = reconcile_positions(local_after, active_after)
+        if not stable_report.consistent:
+            self.store.set_state("trading_state", "HALTED")
+            self.store.add_event(
+                "PNL_SNAPSHOT_INCONSISTENT",
+                {"reason": "Local/exchange positions changed during PnL snapshot",
+                 "broker_only": stable_report.broker_only,
+                 "local_only": stable_report.local_only,
+                 "mismatched": stable_report.mismatched,
+                 "manual_review_required": True},
+                signal.symbol,
+            )
+            return
+        for position in active_after:
+            required = {"markPrice", "entryPrice", "unRealizedProfit"}
+            if required.difference(position):
+                self.store.set_state("trading_state", "HALTED")
+                self.store.add_event(
+                    "POSITION_RISK_DATA_MISSING",
+                    {"symbol": position.get("symbol"),
+                     "missing_fields": sorted(required.difference(position)),
+                     "manual_review_required": True},
+                    str(position.get("symbol", signal.symbol)),
+                )
+                return
+
+        account = account_after
+        positions = positions_after
+        active = active_after
+        equity = Decimal(str(account.get("totalMarginBalance", "0")))
+        available = Decimal(str(account.get("availableBalance", "0")))
+        current_notional = sum(
+            (abs(Decimal(str(p["positionAmt"])) * Decimal(str(p["markPrice"]))) for p in active),
+            Decimal("0"),
+        )
+        same_symbol = any(p.get("symbol") == signal.symbol for p in active)
+        current_total_risk = self.store.total_open_stop_risk()
+
         daily_pnl = sum(
             (Decimal(str(row.get("income", "0"))) for row in day_income if row.get("incomeType") in pnl_types),
             Decimal("0"),
@@ -358,11 +442,8 @@ class TradingEngine:
             await self.execution.execute(signal, decision)
 
     async def request_stop(self) -> None:
-        """Block new entries and wait for any in-flight entry/protection sequence."""
+        """Stop this process without persisting a user-requested PAUSED state."""
         async with self.entry_lock:
-            state = self.store.get_state("trading_state", "RUNNING")
-            if state not in {"HALTED", "RISK_LOCKED"}:
-                self.store.set_state("trading_state", "PAUSED")
             self.stop_event.set()
 
     async def run_forever(self) -> None:

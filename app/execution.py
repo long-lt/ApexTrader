@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 from decimal import Decimal
 from typing import Any
 
@@ -129,12 +131,34 @@ class ExecutionService:
             except OrderOutcomeUnknown:
                 # Do not repeat. Verify by the same stable client ID.
                 await self.client.get_order_by_client_id(symbol, client_id)
-        positions = await self.client.positions(symbol)
-        matching = [row for row in positions if row.get("symbol") == symbol]
-        if len(matching) != 1 or "positionAmt" not in matching[0]:
-            raise RuntimeError(f"Cannot verify emergency close: Binance positionAmt missing for {symbol}")
-        amount = Decimal(str(matching[0]["positionAmt"]))
+        amount = await self._verified_position_amount(symbol)
         return amount == Decimal("0")
+
+    async def _verified_position_amount(
+        self, symbol: str, *, protection_client_ids: set[str] | None = None
+    ) -> Decimal:
+        """Accept an empty Position Information V3 result as flat only after order checks."""
+        rows = await self.client.positions(symbol)
+        matching = [row for row in rows if row.get("symbol") == symbol]
+        if len(matching) > 1 or (rows and not matching):
+            raise RuntimeError(f"Cannot uniquely verify Binance position for {symbol}")
+        if matching:
+            if "positionAmt" not in matching[0]:
+                raise RuntimeError(f"Binance omitted positionAmt for {symbol}")
+            amount = Decimal(str(matching[0]["positionAmt"]))
+        else:
+            amount = Decimal("0")
+        if amount == 0:
+            if protection_client_ids:
+                await self._cancel_known_protection(symbol, protection_client_ids)
+            open_orders, open_algo = await asyncio.gather(
+                self.client.open_orders(symbol), self.client.open_algo_orders(symbol)
+            )
+            if open_orders or open_algo:
+                raise RuntimeError(
+                    f"Binance position response appears flat for {symbol}, but open orders remain"
+                )
+        return amount
 
     async def execute(self, signal: TradingSignal, decision: RiskDecision) -> dict[str, Any]:
         if not decision.approved:
@@ -159,6 +183,24 @@ class ExecutionService:
              "client_order_id": client_order_id},
             signal.symbol,
         )
+
+        mark_time = signal.mark_source_time_ms
+        now_ms = int(time.time() * 1000)
+        mark_age_ms = None if mark_time is None else now_ms - int(mark_time)
+        if mark_age_ms is None or mark_age_ms < -5_000 or mark_age_ms > 90_000:
+            reason = f"Mark price timestamp is missing or stale (age_ms={mark_age_ms})"
+            lifecycle.transition(OrderState.REJECTED)
+            self._save_entry_order(
+                signal, client_order_id, decision, lifecycle, {"error": reason}
+            )
+            self.store.set_order_recovery_stage(client_order_id, "RESOLVED")
+            self.store.add_event(
+                "ENTRY_SUPPRESSED_STALE_MARK",
+                {"client_order_id": client_order_id, "mark_source_time_ms": mark_time,
+                 "mark_age_ms": mark_age_ms, "max_age_ms": 90_000},
+                signal.symbol,
+            )
+            return {"status": "REJECTED", "reason": reason}
 
         try:
             entry = await self.client.place_market_order(
@@ -363,6 +405,7 @@ class ExecutionService:
             stop_client_id=stop_client_id, take_client_id=take_client_id,
             stop_algo_id=stop.get("algoId"), take_algo_id=take.get("algoId"),
             state="PROTECTED", payload=result,
+            entry_client_order_id=client_order_id,
         )
         self.store.add_event("POSITION_PROTECTED", result, signal.symbol)
 
@@ -472,12 +515,88 @@ class ExecutionService:
 
             try:
                 executed_qty = Decimal(str(remote["executedQty"]))
-                positions = await self.client.positions(symbol)
-                matching = [row for row in positions if row.get("symbol") == symbol]
-                if len(matching) != 1 or "positionAmt" not in matching[0]:
-                    raise RuntimeError(f"Cannot verify positionAmt for pending entry {symbol}")
-                amount = Decimal(str(matching[0]["positionAmt"]))
+                average_price = Decimal(str(remote.get("avgPrice", "0") or "0"))
+                if average_price <= 0 and executed_qty > 0:
+                    cumulative_quote = Decimal(str(remote.get("cumQuote", "0") or "0"))
+                    if cumulative_quote > 0:
+                        average_price = cumulative_quote / executed_qty
+                signal_id = str(order["signal_id"])
+                algo_ids = {f"apxs_{signal_id[:20]}", f"apxt_{signal_id[:20]}"}
+
+                self.store.upsert_order(
+                    client_order_id=client_id, symbol=symbol, signal_id=signal_id,
+                    order_type="MARKET", side=str(order["side"]),
+                    quantity=Decimal(str(order["quantity"])),
+                    executed_qty=executed_qty, average_price=average_price,
+                    status=status, payload=order.get("payload", {}),
+                )
+
+                local_position = self.store.get_position(symbol)
+                if local_position and str(local_position.get("state", "")).upper() == "PROTECTED":
+                    expected_side = "LONG" if str(order["side"]).upper() == "BUY" else "SHORT"
+                    same_position = (
+                        str(local_position.get("side", "")).upper() == expected_side
+                        and abs(Decimal(str(local_position["quantity"])) - executed_qty)
+                            <= Decimal("0.00000001")
+                        and local_position.get("stop_client_id") == f"apxs_{signal_id[:20]}"
+                        and local_position.get("take_client_id") == f"apxt_{signal_id[:20]}"
+                    )
+                    if same_position:
+                        active_orders = await self.client.open_algo_orders(symbol)
+                        active_ids = {
+                            str(item.get("clientAlgoId"))
+                            for item in active_orders
+                            if str(item.get("algoStatus", "")).upper() == "NEW"
+                        }
+                        if algo_ids.issubset(active_ids):
+                            try:
+                                order_id = remote.get("orderId")
+                                if order_id is None:
+                                    raise RuntimeError("Recovered entry response omitted orderId")
+                                fills = await self.client.user_trades_for_order(symbol, int(order_id))
+                                for fill in fills:
+                                    self.store.add_fill(
+                                        trade_id=str(fill["id"]),
+                                        client_order_id=client_id,
+                                        symbol=symbol,
+                                        quantity=Decimal(str(fill.get("qty", "0"))),
+                                        price=Decimal(str(fill.get("price", "0"))),
+                                        commission=Decimal(str(fill.get("commission", "0"))),
+                                        payload=fill,
+                                    )
+                                ledger_qty = self.store.fill_quantity_for_order(client_id)
+                                if abs(ledger_qty - executed_qty) > Decimal("0.00000001"):
+                                    raise RuntimeError(
+                                        f"Recovered fill ledger {ledger_qty} differs from executed quantity {executed_qty}"
+                                    )
+                            except Exception as fill_error:
+                                self.store.set_state("trading_state", "HALTED")
+                                self.store.set_order_recovery_stage(client_id, "FILL_LEDGER_PENDING")
+                                self.store.add_event(
+                                    "FILL_LEDGER_RECOVERY_REQUIRED",
+                                    {"client_order_id": client_id, "error": str(fill_error),
+                                     "position_is_protected": True, "manual_review_required": True},
+                                    symbol,
+                                )
+                                return False
+                            self.store.set_order_recovery_stage(client_id, "PROTECTED")
+                            self.store.add_event(
+                                "PENDING_ENTRY_PROTECTED_POSITION_VERIFIED",
+                                {"client_order_id": client_id,
+                                 "position_quantity": local_position["quantity"],
+                                 "protection_client_ids": sorted(algo_ids),
+                                 "fill_ledger_reconciled": True},
+                                symbol,
+                            )
+                            continue
+
+                amount = await self._verified_position_amount(
+                    symbol, protection_client_ids=algo_ids
+                )
             except Exception as exc:
+                if status in terminal:
+                    self.store.set_order_recovery_stage(client_id, "MANUAL_REVIEW_REQUIRED")
+                self.store.set_state("trading_state", "HALTED")
                 self.store.set_state("trading_state", "HALTED")
                 self.store.add_event(
                     "PENDING_ENTRY_POSITION_UNVERIFIED",
@@ -493,6 +612,7 @@ class ExecutionService:
                     or abs(amount) > executed_qty + Decimal("0.00000001")
                 ):
                     self.store.set_state("trading_state", "HALTED")
+                    self.store.set_order_recovery_stage(client_id, "MANUAL_REVIEW_REQUIRED")
                     self.store.add_event(
                         "PENDING_ENTRY_POSITION_MISMATCH",
                         {"client_order_id": client_id, "executed_qty": executed_qty,
@@ -510,8 +630,6 @@ class ExecutionService:
                 )
                 return False
 
-            signal_id = str(order["signal_id"])
-            algo_ids = {f"apxs_{signal_id[:20]}", f"apxt_{signal_id[:20]}"}
             cleanup_error: str | None = None
             try:
                 await self._cancel_known_protection(symbol, algo_ids)
@@ -536,6 +654,7 @@ class ExecutionService:
 
             if not closed or cleanup_error is not None:
                 self.store.set_state("trading_state", "HALTED")
+                self.store.set_order_recovery_stage(client_id, "MANUAL_REVIEW_REQUIRED")
                 self.store.add_event(
                     "PENDING_ENTRY_RECOVERY_INCOMPLETE",
                     {"client_order_id": client_id, "exchange_position_amt": amount,
@@ -575,14 +694,14 @@ class ExecutionService:
         for symbol in report.local_only:
             local = self.store.get_position(symbol)
             try:
-                symbol_rows = await self.client.positions(symbol)
-                if (
-                    len(symbol_rows) != 1
-                    or symbol_rows[0].get("symbol") != symbol
-                    or "positionAmt" not in symbol_rows[0]
-                    or Decimal(str(symbol_rows[0]["positionAmt"])) != 0
-                ):
-                    raise RuntimeError(f"Cannot confirm exchange position is flat for {symbol}")
+                protection_ids = (
+                    {local["stop_client_id"], local["take_client_id"]} if local else None
+                )
+                amount = await self._verified_position_amount(
+                    symbol, protection_client_ids=protection_ids
+                )
+                if amount != 0:
+                    raise RuntimeError(f"Exchange position is not flat for {symbol}")
             except Exception as exc:
                 self.store.set_state("trading_state", "HALTED")
                 self.store.add_event(
