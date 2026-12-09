@@ -35,9 +35,20 @@ def build_derivatives_snapshot(
 
     mark = Decimal(str(premium_index["markPrice"]))
     index = Decimal(str(premium_index["indexPrice"]))
-    funding_rate = Decimal(str(premium_index["lastFundingRate"]))
+    try:
+        rate = Decimal(str(premium_index.get("lastFundingRate")))
+        funding_rate = str(rate) if rate.is_finite() else None
+    except ArithmeticError:
+        funding_rate = None
+
+    def optional_timestamp(value: Any) -> int | None:
+        try:
+            result = int(str(value))
+            return result if result > 0 else None
+        except ValueError:
+            return None
     if (
-        not mark.is_finite() or not index.is_finite() or not funding_rate.is_finite()
+        not mark.is_finite() or not index.is_finite()
         or mark <= ZERO or index <= ZERO
     ):
         raise ValueError("Binance returned non-positive or non-finite mark/index/funding data")
@@ -50,6 +61,7 @@ def build_derivatives_snapshot(
     if age_ms < -5_000 or age_ms > max_mark_age_ms:
         raise ValueError(f"Premium-index mark data is stale or timestamp invalid (age_ms={age_ms})")
 
+    oi_time = optional_timestamp(open_interest.get("time")) if isinstance(open_interest, dict) else None
     interest: Decimal | None = None
     interest_error: str | None = None
     if open_interest is not None:
@@ -59,6 +71,9 @@ def build_derivatives_snapshot(
             interest = _optional_decimal(open_interest.get("openInterest"))
             if interest is None:
                 interest_error = "missing_or_invalid_open_interest"
+            elif oi_time is None or not -5000 <= observed_at_ms - oi_time <= max_mark_age_ms:
+                interest = None
+                interest_error = "missing_or_stale_open_interest_timestamp"
 
     history_rows: list[dict[str, Any]] = []
     for row in open_interest_history or []:
@@ -110,8 +125,9 @@ def build_derivatives_snapshot(
         "mark_price": str(mark),
         "index_price": str(index),
         "basis_pct": str((mark - index) / index * Decimal("100")),
-        "last_funding_rate": str(funding_rate),
-        "next_funding_time_ms": int(premium_index.get("nextFundingTime", 0)),
+        "last_funding_rate": funding_rate,
+        "next_funding_time_ms": optional_timestamp(premium_index.get("nextFundingTime")),
+        "open_interest_source_time_ms": oi_time,
         "open_interest": str(interest) if interest is not None else None,
         "open_interest_notional_usdt": str(open_interest_value) if open_interest_value is not None else None,
         "open_interest_change_pct": str(oi_change_pct) if oi_change_pct is not None else None,

@@ -153,7 +153,9 @@ class BacktestEngine:
                 signal_index += 1
                 # Ignore signals that do not correspond to an actual historical
                 # candle. Among eligible candidates, use the newest one.
-                if candidate.candle_close_time in valid_signal_times and position is None:
+                if (candidate.candle_close_time in valid_signal_times and position is None
+                    and (candidate.mark_source_time_ms is None or candidate.mark_source_time_ms <= candle.open_time)
+                ):
                     available_signal = candidate
 
             if position is None and available_signal is not None and available_signal.reference_price > ZERO:
@@ -164,7 +166,7 @@ class BacktestEngine:
                     direction = ONE if signal.side is Side.LONG else Decimal("-1")
                     entry = candle.open * (ONE + self.slippage_rate * direction)
                     risk_budget = cash_equity * risk_per_trade
-                    quantity = min(risk_budget / distance, cash_equity * Decimal(leverage) / entry)
+                    quantity = min(risk_budget / distance, cash_equity / (entry * (ONE / Decimal(leverage) + self.fee_rate)))
                     if quantity > ZERO:
                         notional = quantity * entry
                         try:
@@ -211,7 +213,7 @@ class BacktestEngine:
                 elif candle.open <= position.stop_price:
                     exit_price, reason, gap_exit = candle.open, "stop_loss_gap", True
                 elif candle.open >= position.take_profit_price:
-                    exit_price, reason = position.take_profit_price, "take_profit"
+                    exit_price, reason, gap_exit = position.take_profit_price, "take_profit", True
                 elif candle.low <= position.stop_price:
                     exit_price, reason = position.stop_price, "stop_loss"
                 elif candle.low <= position.liquidation_price:
@@ -224,7 +226,7 @@ class BacktestEngine:
                 elif candle.open >= position.stop_price:
                     exit_price, reason, gap_exit = candle.open, "stop_loss_gap", True
                 elif candle.open <= position.take_profit_price:
-                    exit_price, reason = position.take_profit_price, "take_profit"
+                    exit_price, reason, gap_exit = position.take_profit_price, "take_profit", True
                 elif candle.high >= position.stop_price:
                     exit_price, reason = position.stop_price, "stop_loss"
                 elif candle.high >= position.liquidation_price:

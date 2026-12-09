@@ -89,3 +89,13 @@ def test_strategy_rejects_non_finite_latest_closed_candle_without_backshifting()
     assert HybridStrategy().evaluate(
         "BTCUSDT", h1, invalid, Decimal("123.2"), now_ms
     ) is None
+
+
+def test_historical_nonfinite_volume_suppresses_otherwise_valid_signal():
+    from dataclasses import replace
+    h1, m15, now = make_breakout_market()
+    for history in (h1, m15):
+        original = history[0]
+        history[0] = replace(original, volume=Decimal("NaN"))
+        assert HybridStrategy().evaluate("BTCUSDT", h1, m15, Decimal("123.2"), now) is None
+        history[0] = original

@@ -67,7 +67,7 @@ class BinanceFuturesClient:
         url = f"{DEMO_REST_URL}{path}" + (f"?{query}" if query else "")
         try:
             response = await self._http.request(method, url, headers=headers)
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as exc:
+        except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError, httpx.DecodingError) as exc:
             if signed and self._is_order_mutation(method, path):
                 raise OrderOutcomeUnknown(
                     "Order mutation timed out; reconcile by the supplied client ID before retry"
@@ -96,7 +96,26 @@ class BinanceFuturesClient:
                     )
             raise BinanceAPIError(f"Binance HTTP {response.status_code}: {detail}")
         try:
-            return response.json()
+            data = response.json()
+            if signed and self._is_order_mutation(method, path):
+                algo = path.endswith("/algoOrder")
+                status = "algoStatus" if algo else "status"
+                identity = "algoId" if algo else "orderId"
+                cancel_ack = algo and method == "DELETE" and isinstance(data, dict) and str(data.get("code")) == "200"
+                expected_id = query_params.get("newClientOrderId") or query_params.get("clientAlgoId") or query_params.get("origClientOrderId")
+                if expected_id and (not isinstance(data, dict) or data.get("clientAlgoId" if algo else "clientOrderId") != expected_id):
+                    raise OrderOutcomeUnknown("Mutation acknowledgement has no matching client identity")
+                order_states = (
+                    {"NEW", "TRIGGERING", "TRIGGERED", "FINISHED", "CANCELED", "EXPIRED", "REJECTED"}
+                    if algo else {"NEW", "PARTIALLY_FILLED", "FILLED", "CANCELED", "EXPIRED",
+                                  "EXPIRED_IN_MATCH", "REJECTED"}
+                )
+                if not cancel_ack and (
+                    not isinstance(data, dict) or not str(data.get(identity, "")).isdigit()
+                    or not isinstance(data.get(status), str) or data[status] not in order_states
+                ):
+                    raise OrderOutcomeUnknown("Missing order acknowledgement; reconcile by client ID")
+            return data
         except ValueError as exc:
             if signed and self._is_order_mutation(method, path):
                 raise OrderOutcomeUnknown(
@@ -150,6 +169,10 @@ class BinanceFuturesClient:
             "GET", "/fapi/v1/userTrades",
             {"symbol": symbol, "orderId": order_id, "limit": 1000}, signed=True,
         )
+
+    async def trades_since(self, symbol: str, from_id: int) -> list[dict[str, Any]]:
+        return await self.request("GET", "/fapi/v1/userTrades",
+                                  {"symbol": symbol, "fromId": from_id, "limit": 1000}, signed=True)
 
     async def income_history(
         self, start_time_ms: int, end_time_ms: int | None = None, *, max_pages: int = 100

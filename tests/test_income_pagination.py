@@ -45,7 +45,8 @@ async def test_income_history_paginates_past_first_thousand_rows():
 
 
 @pytest.mark.asyncio
-async def test_income_history_refuses_repeated_full_page_without_progress():
+@pytest.mark.parametrize("funding", [False, True])
+async def test_history_refuses_repeated_full_page_without_progress(funding):
     calls = 0
     first_page = [
         {"tranId": i, "time": 100 + i, "symbol": "BTCUSDT",
@@ -56,7 +57,7 @@ async def test_income_history_refuses_repeated_full_page_without_progress():
     async def handler(_request):
         nonlocal calls
         calls += 1
-        return httpx.Response(200, json=first_page)
+        return httpx.Response(200, json=[dict(row, fundingTime=row["time"]) for row in first_page] if funding else first_page)
 
     settings = Settings(
         _env_file=None, binance_api_key="demo-key", binance_api_secret="demo-secret"
@@ -65,7 +66,10 @@ async def test_income_history_refuses_repeated_full_page_without_progress():
     client = BinanceFuturesClient(settings, http=http)
     try:
         with pytest.raises(BinanceAPIError, match="cannot advance"):
-            await client.income_history(100)
+            if funding:
+                await client.funding_history("BTCUSDT", 100)
+            else:
+                await client.income_history(100)
     finally:
         await client.close()
 

@@ -56,11 +56,13 @@ function markDashboardStale(error){
 async function refresh(){
   if(refreshInFlight)return;
   refreshInFlight=true;
+  const controller=new AbortController();
+  const timer=setTimeout(()=>controller.abort(),8000);
   try {
   const [s,e,m]=await Promise.all([
-    fetch('/api/status').then(r=>{if(!r.ok)throw new Error('status unavailable');return r.json();}),
-    fetch('/api/events?limit=50').then(r=>{if(!r.ok)throw new Error('events unavailable');return r.json();}),
-    fetch('/api/derivatives').then(r=>{if(!r.ok)throw new Error('derivatives unavailable');return r.json();})
+    fetch('/api/status',{signal:controller.signal}).then(r=>{if(!r.ok)throw new Error('status unavailable');return r.json();}),
+    fetch('/api/events?limit=50',{signal:controller.signal}).then(r=>{if(!r.ok)throw new Error('events unavailable');return r.json();}),
+    fetch('/api/derivatives',{signal:controller.signal}).then(r=>{if(!r.ok)throw new Error('derivatives unavailable');return r.json();})
   ]);
   document.querySelector('#state').textContent=s.state;
   document.querySelector('#trading').textContent=s.trading_enabled?'ENABLED (DEMO)':'DISABLED';
@@ -73,7 +75,7 @@ async function refresh(){
     const basis=Number(x.basis_pct), funding=Number(x.last_funding_rate), oi=x.open_interest_change_pct===null?null:Number(x.open_interest_change_pct);
     cell(tr,x.symbol);cell(tr,fmt(x.mark_price,4));cell(tr,fmt(x.index_price,4));
     cell(tr,fmt(x.basis_pct,4)+'%',basis>=0?'positive':'negative');
-    cell(tr,(funding*100).toFixed(4)+'%/period',funding>=0?'positive':'negative');
+    cell(tr,x.last_funding_rate==null?'—':(funding*100).toFixed(4)+'%/period',x.last_funding_rate==null?'':funding>=0?'positive':'negative');
     cell(tr,utc(x.next_funding_time_ms));
     cell(tr,fmt(x.open_interest_notional_usdt,0)+' USDT');
     cell(tr,oi===null?'—':fmt(oi,2)+'%',oi===null?'':oi>=0?'positive':'negative');
@@ -89,6 +91,8 @@ async function refresh(){
   if(!e.length){const tr=document.createElement('tr');cell(tr,'No events yet');tbody.append(tr);}
   for(const x of e){const tr=document.createElement('tr');cell(tr,x.created_at);cell(tr,x.event_type);cell(tr,x.symbol||'—');cell(tr,JSON.stringify(x.payload).slice(0,180));tbody.append(tr);}
   } finally {
+    clearTimeout(timer);
+    controller.abort();
     refreshInFlight=false;
   }
 }

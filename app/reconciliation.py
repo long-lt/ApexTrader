@@ -28,6 +28,7 @@ def reconcile_positions(
     """Compare one-way local position records with non-zero exchange positions."""
     local = {str(row["symbol"]): row for row in local_positions}
     broker: dict[str, dict[str, Any]] = {}
+    duplicates = set()
     for row in broker_positions:
         if "positionAmt" not in row:
             raise ValueError(
@@ -35,7 +36,10 @@ def reconcile_positions(
             )
         amount = Decimal(str(row["positionAmt"]))
         if amount != ZERO:
-            broker[str(row["symbol"])] = row
+            symbol = str(row["symbol"])
+            if symbol in broker:
+                duplicates.add(symbol)
+            broker[symbol] = row
     broker_only = sorted(set(broker) - set(local))
     local_only = sorted(set(local) - set(broker))
     mismatched: list[str] = []
@@ -51,4 +55,4 @@ def reconcile_positions(
         if expected_side != actual_side or abs(expected_qty - actual_qty) > quantity_tolerance:
             mismatched.append(symbol)
 
-    return ReconciliationReport(tuple(broker_only), tuple(local_only), tuple(mismatched))
+    return ReconciliationReport(tuple(broker_only), tuple(local_only), tuple(sorted(duplicates.union(mismatched))))

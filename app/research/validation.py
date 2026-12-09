@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Generic, Sequence, TypeVar
+from typing import Iterator, Callable, Generic, Sequence, TypeVar
 
 
 T = TypeVar("T")
@@ -35,28 +35,34 @@ def walk_forward_splits(
     test_size: int,
     step_size: int | None = None,
 ) -> tuple[WalkForwardFold[T], ...]:
+    return tuple(_iter_folds(rows, train_size=train_size, test_size=test_size, step_size=step_size))
+
+
+def _iter_folds(
+    rows: Sequence[T],
+    *,
+    train_size: int,
+    test_size: int,
+    step_size: int | None = None,
+) -> Iterator[WalkForwardFold[T]]:
     """Create strictly chronological, non-overlapping train/test folds."""
     step = test_size if step_size is None else step_size
     if train_size < 2 or test_size < 1 or step < 1:
         raise ValueError("train_size must be >= 2; test_size and step_size must be positive")
-    folds: list[WalkForwardFold[T]] = []
     test_start = train_size
     fold = 1
     while test_start + test_size <= len(rows):
-        folds.append(
-            WalkForwardFold(
-                fold=fold,
-                train_start=test_start - train_size,
-                train_end=test_start,
-                test_start=test_start,
-                test_end=test_start + test_size,
-                train=tuple(rows[test_start - train_size:test_start]),
-                test=tuple(rows[test_start:test_start + test_size]),
-            )
+        yield WalkForwardFold(
+            fold=fold,
+            train_start=test_start - train_size,
+            train_end=test_start,
+            test_start=test_start,
+            test_end=test_start + test_size,
+            train=tuple(rows[test_start - train_size:test_start]),
+            test=tuple(rows[test_start:test_start + test_size]),
         )
         fold += 1
         test_start += step
-    return tuple(folds)
 
 
 def run_walk_forward(
@@ -69,7 +75,7 @@ def run_walk_forward(
     step_size: int | None = None,
 ) -> tuple[WalkForwardResult[ResultT], ...]:
     """Fit only on each train window and evaluate on its later, unseen test window."""
-    folds = walk_forward_splits(rows, train_size=train_size, test_size=test_size, step_size=step_size)
+    folds = _iter_folds(rows, train_size=train_size, test_size=test_size, step_size=step_size)
     results: list[WalkForwardResult[ResultT]] = []
     for fold in folds:
         model = fit(fold.train)

@@ -20,7 +20,7 @@ def test_build_derivatives_snapshot_calculates_basis_and_open_interest_change():
             "nextFundingTime": 1800000000000,
             "time": 3000,
         },
-        {"symbol": "BTCUSDT", "openInterest": "10"},
+        {"symbol": "BTCUSDT", "openInterest": "10", "time": 3000},
         [
             {"timestamp": 500, "sumOpenInterest": "Infinity", "sumOpenInterestValue": "800"},
             {"timestamp": 1000, "sumOpenInterest": "8", "sumOpenInterestValue": "800"},
@@ -44,6 +44,12 @@ def test_build_derivatives_snapshot_allows_missing_open_interest_but_rejects_sta
     snapshot = build_derivatives_snapshot(
         "BTCUSDT", fresh, None, [], observed_at_ms=3000
     )
+    missing = build_derivatives_snapshot(
+        "BTCUSDT", dict(fresh, lastFundingRate="NaN", nextFundingTime=None),
+        {"openInterest": "10", "time": 1}, observed_at_ms=3000, max_mark_age_ms=1000,
+    )
+    assert missing["last_funding_rate"] is None and missing["next_funding_time_ms"] is None
+    assert missing["open_interest"] is None
     assert snapshot["open_interest"] is None
     assert snapshot["open_interest_notional_usdt"] is None
     stale = dict(fresh, time=1)
@@ -122,7 +128,7 @@ async def test_binance_derivatives_market_data_fetches_mark_funding_and_open_int
                 "lastFundingRate": "0.0001", "nextFundingTime": 1800000000000, "time": 3000,
             })
         if request.url.path.endswith("/openInterest") and "/futures/data/" not in request.url.path:
-            return httpx.Response(200, json={"symbol": "BTCUSDT", "openInterest": "10"})
+            return httpx.Response(200, json={"symbol": "BTCUSDT", "openInterest": "10", "time": 3000})
         if request.url.path.endswith("/openInterestHist"):
             return httpx.Response(200, json=[
                 {"symbol": "BTCUSDT", "timestamp": 1000, "sumOpenInterest": "9", "sumOpenInterestValue": "909"}

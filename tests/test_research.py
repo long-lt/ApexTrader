@@ -104,3 +104,14 @@ def test_backtest_does_not_charge_funding_after_a_stop_gap_exit():
     assert result.trades[0].exit_reason == "stop_loss_gap"
     assert result.trades[0].exit_time_ms == 20
     assert result.total_funding == 0
+
+
+def test_one_x_long_exits_at_gap_open_before_funding_and_rejects_future_mark():
+    from dataclasses import replace
+    candles = [candle(0, 100, 101, 99, 100, 9), candle(10, 100, 102, 99, 101, 19),
+               candle(20, 115, 119, 114, 116, 29)]
+    signal = make_signal("gap", 9)
+    engine = BacktestEngine()
+    result = engine.run(candles, [signal], leverage=1, funding=[FundingPoint(21, Decimal(".01"))])
+    assert result.trades[0].exit_time_ms == 20 and result.total_funding == 0
+    assert engine.run(candles, [replace(signal, mark_source_time_ms=11)], leverage=1).trade_count == 0

@@ -109,3 +109,31 @@ async def test_http_500_internal_error_is_treated_as_ambiguous_order_outcome():
             await client.place_market_order("BTCUSDT", "BUY", Decimal("0.01"), "apx-500")
     finally:
         await client.close()
+
+
+@pytest.mark.parametrize("payload", [[], None, {}, {"status": "FILLED", "orderId": 1, "clientOrderId": "other"}])
+async def test_invalid_order_ack_requires_lookup_without_retry(payload):
+    calls = []
+
+    async def handler(request):
+        calls.append(request.method)
+        return httpx.Response(200, json=payload)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = BinanceFuturesClient(settings(), http=http)
+        with pytest.raises(OrderOutcomeUnknown):
+            await client.place_market_order("BTCUSDT", "BUY", Decimal("1"), "apx-test")
+    assert calls == ["POST"]
+
+
+async def test_decoding_failure_depends_on_request_kind():
+    async def handler(request):
+        raise httpx.DecodingError("bad encoding")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        client = BinanceFuturesClient(settings(), http=http)
+        with pytest.raises(OrderOutcomeUnknown):
+            await client.place_market_order("BTCUSDT", "BUY", Decimal("1"), "apx-test")
+        with pytest.raises(BinanceAPIError) as exc:
+            await client.positions()
+        assert not isinstance(exc.value, OrderOutcomeUnknown)

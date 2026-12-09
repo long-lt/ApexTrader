@@ -192,6 +192,20 @@ class Store:
             ).fetchall()
         return [dict(row) | {"payload": json.loads(row["payload"])} for row in rows]
 
+    def release_prepared_entry(self, client_order_id: str) -> None:
+        """Allow fresh market and risk checks on an unsubmitted signal."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT signal_id FROM orders WHERE client_order_id=? AND status='SUBMITTING' "
+                "AND json_extract(payload, '$._recovery.stage')='PREPARING'",
+                (client_order_id,),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError("Entry is no longer in preparation")
+            conn.execute("DELETE FROM orders WHERE client_order_id=?", (client_order_id,))
+            conn.execute("DELETE FROM processed_signals WHERE signal_id=?", (row["signal_id"],))
+
     def tracked_symbols(self) -> set[str]:
         with self._connect() as conn:
             rows = conn.execute(

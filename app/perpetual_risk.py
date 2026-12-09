@@ -41,6 +41,14 @@ class MaintenanceSchedule:
     symbol: str
     brackets: tuple[MaintenanceBracket, ...]
 
+    def __post_init__(self) -> None:
+        if not self.brackets or self.brackets[0].notional_floor != ZERO:
+            raise ValueError("Maintenance schedule must start at zero")
+        for left, right in zip(self.brackets, self.brackets[1:]):
+            boundary = right.notional_floor
+            if left.notional_cap != boundary or left.maintenance_margin(boundary) != right.maintenance_margin(boundary):
+                raise ValueError("Discontinuous maintenance schedule")
+
     @classmethod
     def from_binance(cls, payload: Any, symbol: str) -> "MaintenanceSchedule":
         rows = payload if isinstance(payload, list) else [payload]
@@ -83,6 +91,9 @@ class MaintenanceSchedule:
         """Solve maintenance equality per tier and accept only a self-consistent tier."""
         if quantity <= ZERO or entry_price <= ZERO or isolated_wallet < ZERO:
             raise ValueError("Invalid quantity, entry price, or isolated wallet")
+        if side is Side.LONG and isolated_wallet >= quantity * entry_price:
+            self.bracket_for(quantity * entry_price)
+            return ZERO
         for bracket in self.brackets:
             if side is Side.LONG:
                 denominator = quantity * (Decimal("1") - bracket.maintenance_rate)

@@ -52,9 +52,9 @@ class TradingEngine:
                 max_total_notional_equity=Decimal(str(settings.max_total_notional_equity)),
             )
         )
-        self.execution = ExecutionService(client, store)
         self.entry_lock = asyncio.Lock()
         self.stop_event = asyncio.Event()
+        self.execution = ExecutionService(client, store, stop_event=self.stop_event)
 
     async def scan_once(self) -> list[dict]:
         results: list[dict] = []
@@ -190,10 +190,11 @@ class TradingEngine:
         now = datetime.now(timezone.utc)
         day_start = datetime(now.year, now.month, now.day, tzinfo=timezone.utc)
         week_start = day_start - timedelta(days=now.weekday())
-        week_income, day_income = await asyncio.gather(
-            self.client.income_history(int(week_start.timestamp() * 1000)),
-            self.client.income_history(int(day_start.timestamp() * 1000)),
+        week_income = await self.client.income_history(
+            int(week_start.timestamp() * 1000), int(now.timestamp() * 1000)
         )
+        day_start_ms = int(day_start.timestamp() * 1000)
+        day_income = [row for row in week_income if int(row["time"]) >= day_start_ms]
         pnl_types = {"REALIZED_PNL", "COMMISSION", "FUNDING_FEE"}
         # Re-snapshot after income-history awaits so positions closed during
         # that interval cannot contribute stale unrealized PnL to the loss gates.
@@ -261,11 +262,11 @@ class TradingEngine:
         current_total_risk = self.store.total_open_stop_risk()
 
         daily_pnl = sum(
-            (Decimal(str(row.get("income", "0"))) for row in day_income if row.get("incomeType") in pnl_types),
+            (Decimal(str(row["income"])) for row in day_income if row.get("incomeType") in pnl_types),
             Decimal("0"),
         )
         weekly_pnl = sum(
-            (Decimal(str(row.get("income", "0"))) for row in week_income if row.get("incomeType") in pnl_types),
+            (Decimal(str(row["income"])) for row in week_income if row.get("incomeType") in pnl_types),
             Decimal("0"),
         )
         unrealized = sum(
@@ -443,19 +444,36 @@ class TradingEngine:
 
     async def request_stop(self) -> None:
         """Stop this process without persisting a user-requested PAUSED state."""
+        self.stop_event.set()
         async with self.entry_lock:
-            self.stop_event.set()
+            pass  # Drain the active entry before closing its client.
 
     async def run_forever(self) -> None:
+        try:
+            await self._run_loop()
+        finally:
+            # A failed lookup or local write may have outlived the active entry.
+            # Keep the client available for a final attempt to resolve that intent.
+            if self.settings.orders_allowed and self.store.pending_entry_orders():
+                if not await self.execution.reconcile():
+                    logger.critical("Shutdown reconciliation incomplete; manual intervention required")
+
+    async def _run_loop(self) -> None:
         while not self.stop_event.is_set():
+            ready = True
             if self.settings.orders_allowed:
                 try:
-                    await self.execution.reconcile()
+                    ready = await self.execution.reconcile() and not self.execution.storage_failed
+                    account = await self.client.account()
+                    equity = Decimal(str(account["totalMarginBalance"]))
+                    previous = Decimal(self.store.get_state("high_water_equity", str(equity)))
+                    self.store.set_state("high_water_equity", str(max(previous, equity)))
                 except Exception:
+                    ready = False
                     logger.exception("Exchange reconciliation failed; locking new entries")
                     self.store.set_state("trading_state", "HALTED")
                     self.store.add_event("RECONCILIATION_ERROR", {"manual_review_required": True})
-            if not self.stop_event.is_set():
+            if ready and not self.stop_event.is_set():
                 await self.scan_once()
             if not self.stop_event.is_set():
                 try:

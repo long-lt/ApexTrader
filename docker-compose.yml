@@ -3,7 +3,7 @@ services:
     build: .
     container_name: apextrader-demo
     restart: unless-stopped
-    stop_grace_period: 3m
+    stop_grace_period: 10m
     env_file: .env
     ports:
       - "127.0.0.1:8000:8000"

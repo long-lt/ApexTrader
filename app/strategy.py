@@ -49,7 +49,8 @@ class HybridStrategy:
         required = ("open", "high", "low", "close", "volume")
         if any(
             not math.isfinite(float(getattr(candle, field)))
-            for candle in (h1[-1], m15[-1])
+            for history in (h1, m15)
+            for candle in history
             for field in required
         ):
             return None
