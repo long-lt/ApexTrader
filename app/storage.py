@@ -178,12 +178,13 @@ class Store:
                 SELECT * FROM orders
                 WHERE order_type='MARKET' AND (
                     json_extract(payload, '$._recovery.stage') IN
-                       ('SUBMITTING', 'CANCEL_REQUESTED', 'PROTECTION_PENDING')
+                       ('SUBMITTING', 'CANCEL_REQUESTED', 'PROTECTION_PENDING',
+                        'FILL_LEDGER_PENDING')
                     OR (
                         status IN ('SUBMITTING', 'UNKNOWN', 'NEW', 'PARTIALLY_FILLED')
                         AND COALESCE(json_extract(payload, '$._recovery.stage'), '') NOT IN
-                            ('FILL_LEDGER_PENDING', 'PROTECTED', 'RESOLVED',
-                             'RESOLVED_BY_RECOVERY_CLOSE', 'MANUAL_REVIEW_REQUIRED')
+                            ('PROTECTED', 'RESOLVED', 'RESOLVED_BY_RECOVERY_CLOSE',
+                             'MANUAL_REVIEW_REQUIRED')
                     )
                 )
                 ORDER BY updated_at, client_order_id

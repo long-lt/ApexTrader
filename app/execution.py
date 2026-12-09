@@ -532,7 +532,10 @@ class ExecutionService:
                 )
 
                 local_position = self.store.get_position(symbol)
-                if local_position and str(local_position.get("state", "")).upper() == "PROTECTED":
+                local_position_state = (
+                    str(local_position.get("state", "")).upper() if local_position else ""
+                )
+                if local_position and local_position_state not in {"CLOSED", "CANCELED"}:
                     expected_side = "LONG" if str(order["side"]).upper() == "BUY" else "SHORT"
                     same_position = (
                         str(local_position.get("side", "")).upper() == expected_side
@@ -541,6 +544,20 @@ class ExecutionService:
                         and local_position.get("stop_client_id") == f"apxs_{signal_id[:20]}"
                         and local_position.get("take_client_id") == f"apxt_{signal_id[:20]}"
                     )
+                    if not same_position:
+                        self.store.set_state("trading_state", "HALTED")
+                        self.store.set_order_recovery_stage(client_id, "MANUAL_REVIEW_REQUIRED")
+                        self.store.add_event(
+                            "PENDING_ENTRY_LOCAL_POSITION_MISMATCH",
+                            {"client_order_id": client_id,
+                             "local_position_side": local_position.get("side"),
+                             "local_position_quantity": local_position.get("quantity"),
+                             "local_stop_client_id": local_position.get("stop_client_id"),
+                             "local_take_client_id": local_position.get("take_client_id"),
+                             "manual_review_required": True},
+                            symbol,
+                        )
+                        return False
                     if same_position:
                         active_orders = await self.client.open_algo_orders(symbol)
                         active_ids = {
